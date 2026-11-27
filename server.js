@@ -103,7 +103,7 @@ const POSTBACK_KEY = process.env.POSTBACK_KEY || derive('postback').slice(0, 32)
 // تأكيد الإعلان من Monetag عبر Postback: عند ضبط ADS_CONFIRM=1 لا تُصرف مكافأة الإعلان إلا إذا وصل الخادمَ حدث حقيقي (impression/click) لجلسة المستخدم الحالية
 const ADS_CONFIRM = process.env.ADS_CONFIRM === '1';
 // روابط رسالة الترحيب (/start) — يمكن تغييرها من متغيرات البيئة دون تعديل الكود
-const FRONTEND_URL = APP_URL || 'https://jovial-marigold-96501a.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
+const FRONTEND_URL = APP_URL || 'https://gleaming-figolla-da755c.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
 const CHANNEL_URL = process.env.CHANNEL_URL || 'https://t.me/moneyslayerchannel';  // رابط القناة
 const GROUP_URL = process.env.GROUP_URL || 'https://t.me/moneyslayergroup';        // رابط المجموعة
 const INIT_MAX_AGE = 24 * 3600; // ثانية — عمر initData المسموح
