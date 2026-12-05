@@ -44,8 +44,8 @@
      GET  /api/referrals
      POST /api/referrals/milestone    {friends}
      POST /api/promo/redeem           {code}
-     POST /api/ads/start    فحص مسبق قبل عرض إعلان CleanAds (الحد اليومي/الفاصل) ويعيد placementId/test/reward — لا يمنح مكافأة
-     GET  /callback/cleanads  (وPOST) Reward Callback من خوادم CleanAds: المكافأة تُمنح هنا فقط بعد التحقق من التوقيع (خارج /api عمدًا)
+     POST /api/ads/start    فحص مسبق قبل عرض إعلان Monetag (الحد اليومي/الفاصل) ويعيد token لمرة واحدة (يُمرَّر كـ ymid) + reward — لا يمنح مكافأة
+     GET  /postback/monetag  (وPOST) Postback من خوادم Monetag: المكافأة تُمنح هنا فقط (ymid = توكن /ads/start) عند reward_event_type=valued — خارج /api عمدًا
      GET  /api/contest                مسابقة السفر والعمل في هولندا: أعدادي (إعلانات/دعوات/مهام) + حالة التحقق + رتبتي + أفضل 10
      POST /api/contest/verify         يتحقق الخادم من اكتمال الشروط الثلاثة ويعتمد المشاركة (مرة واحدة)
      POST /api/withdraw               {method,amount,address} | {method:'bank',amount,address,bank,holder,country,countryName}
@@ -100,20 +100,16 @@ const APP_URL = process.env.APP_URL || '';
 const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '';
 // مفتاح Postback الخاص بـ AdBlueMedia (يُشتق من BOT_TOKEN إن لم يُضبط). يُوضع في رابط إعادة الإرسال ?key=... ويستعرضه الأدمن عبر الإجراء postbackUrl
 const POSTBACK_KEY = process.env.POSTBACK_KEY || derive('postback').slice(0, 32);
-// ── CleanAds (الإعلانات المكافأة Rewarded Ads) ──
-// CLEANADS_CALLBACK_SECRET: سر التوقيع من لوحة CleanAds — يوضع في متغيرات Railway فقط. بدونه يرفض الخادم كل إشعارات المكافأة.
-// CLEANADS_PLACEMENT_ID: معرّف الـPlacement (الافتراضي معرّف المشروع). CLEANADS_TEST=1 لوضع الاختبار (test:true في SDK) ثم احذفه/اجعله 0 عند الإطلاق.
-// CLEANADS_REQUIRE_VERIFIED=1 (اختياري): لا تُمنح المكافأة إلا إذا كان user_verified في الإشعار true/1.
+// ── Monetag (الإعلانات المكافأة Rewarded Interstitial) ──
+// المكافأة: /api/ads/start (توكن) ← الواجهة تعرض الإعلان بـ show_12092133({ ymid: token }) ← Monetag يرسل Postback إلى /postback/monetag فيمنح الخادم المكافأة.
+// MONETAG_POSTBACK_KEY (مستحسن): المفتاح السري في رابط Postback (?key=...). إن لم يُضبط يُشتق من BOT_TOKEN ويستعرضه الأدمن عبر الإجراء monetagPostbackUrl.
 // ADS_REWARD / ADS_DAILY_LIMIT / ADS_COOLDOWN (اختيارية): قيم افتراضية فقط (مكافأة الإعلان بالدولار · الحد اليومي لكل مستخدم · الفاصل بالثواني). الأدمن يغيّرها من لوحة الإدارة ← الإعدادات ← الإعلانات وما يحفظه هناك هو المعتمد.
-const CLEANADS_PLACEMENT_ID = (process.env.CLEANADS_PLACEMENT_ID || 'pl_9NsXb2HuwNOD').trim();
-const CLEANADS_CALLBACK_SECRET = process.env.CLEANADS_CALLBACK_SECRET || '';
-const CLEANADS_TEST = process.env.CLEANADS_TEST === '1';
-const CLEANADS_REQUIRE_VERIFIED = process.env.CLEANADS_REQUIRE_VERIFIED === '1';
-const CLEANADS_MAX_AGE = 3600; // ثانية — يُرفض أي إشعار أقدم من ذلك (وفق التوثيق)
 const envNum = (k, d, min, max) => { const n = Number(process.env[k]); return Number.isFinite(n) && n >= min && n <= max ? n : d; };
 const ADS_REWARD = envNum('ADS_REWARD', 0.01, 0, 100);
 const ADS_DAILY_LIMIT = Math.round(envNum('ADS_DAILY_LIMIT', 150, 1, 10000));
 const ADS_COOLDOWN = Math.round(envNum('ADS_COOLDOWN', 15, 0, 86400));
+const ADS_TOKEN_TTL = 3600; // ثانية — صلاحية توكن الإعلان (يُقبل Postback خلالها)
+const MONETAG_KEY = (process.env.MONETAG_POSTBACK_KEY || derive('monetag').slice(0, 32)).trim();
 // روابط رسالة الترحيب (/start) — يمكن تغييرها من متغيرات البيئة دون تعديل الكود
 const FRONTEND_URL = APP_URL || 'https://gleaming-figolla-da755c.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
 const CHANNEL_URL = process.env.CHANNEL_URL || 'https://t.me/moneyslayerchannel';  // رابط القناة
@@ -122,7 +118,6 @@ const INIT_MAX_AGE = 24 * 3600; // ثانية — عمر initData المسموح
 const DAY = 86400000;
 
 if (!MONGODB_URI) console.error('❌ MONGODB_URI غير مضبوط: لن يعمل الخادم بدون قاعدة بيانات.');
-if (!CLEANADS_CALLBACK_SECRET) console.warn('⚠️  CLEANADS_CALLBACK_SECRET غير مضبوط: سيرفض الخادم كل إشعارات مكافآت الإعلانات (لن تُمنح أي مكافأة إعلان).');
 if (!DEV_MODE && !BOT_TOKEN) console.warn('⚠️  BOT_TOKEN غير مضبوط: كل طلبات المستخدمين ستُرفض.');
 if (!WEBHOOK_SECRET) console.warn('⚠️  WEBHOOK_SECRET غير مضبوط: لن تُحتسب الإحالة القادمة من رابط البوت (?start=) — رابط التطبيق المباشر (startapp) يعمل.');
 if (!ADMIN_USER || !ADMIN_PASS) console.warn('⚠️  ADMIN_USER/ADMIN_PASS غير مضبوطين: دخول الأدمن معطّل.');
@@ -138,8 +133,8 @@ const DEFAULT_CONFIG = {
   dailyGoal: 3,
   chestReward: 0.3,
   milestones: [{ friends: 5, bonus: 2 }, { friends: 10, bonus: 5 }, { friends: 25, bonus: 15 }, { friends: 50, bonus: 40 }],
-  // ads (CleanAds): enabled/reward/dailyLimit/cooldown تُدار من لوحة الأدمن (القيم هنا افتراضية من متغيرات البيئة). placementId/test يفرضهما الخادم من البيئة
-  ads: { enabled: true, reward: ADS_REWARD, dailyLimit: ADS_DAILY_LIMIT, cooldown: ADS_COOLDOWN, placementId: CLEANADS_PLACEMENT_ID, test: CLEANADS_TEST },
+  // ads (Monetag): enabled/reward/dailyLimit/cooldown تُدار من لوحة الأدمن (القيم هنا افتراضية من متغيرات البيئة)
+  ads: { enabled: true, reward: ADS_REWARD, dailyLimit: ADS_DAILY_LIMIT, cooldown: ADS_COOLDOWN },
   // crash: لعبة الصاروخ التجريبية — enabled = إظهار زر اللعبة · startBalance = الرصيد التجريبي الابتدائي · minBet/maxBet = حدود الرهان · waitSec = الانتظار بين الجولات (ثانية) · rtp = نسبة العائد للاعب %
   //        الحد الأقصى للمضاعف ثابت 22× (CRASH_CAP) · الرهان من 0.3 إلى 1000 · rtp=88 يعني ميزة معلنة للمنصة 12% على كل الرهانات
   crash: { enabled: true, startBalance: 1000, minBet: 0.3, maxBet: 1000, waitSec: 5, rtp: 88 },
@@ -201,7 +196,7 @@ async function connect() {
   users = db.collection('users'); tasksC = db.collection('tasks'); promos = db.collection('promos');
   settingsC = db.collection('settings'); metaC = db.collection('meta');
   crashC = db.collection('crashRounds'); crashBets = db.collection('crashBets'); treasureC = db.collection('treasureGames'); supportC = db.collection('support'); cpaC = db.collection('cpaConversions');
-  adImps = db.collection('adImpressions'); // _id = imp_id من CleanAds (فريد) → يمنع تكرار المكافأة
+  adImps = db.collection('adImpressions'); // _id = توكن الإعلان (فريد، لمرة واحدة) → يمنع تكرار المكافأة
   await Promise.all([
     users.createIndex({ invitedBy: 1 }), users.createIndex({ totalEarned: -1 }), users.createIndex({ joinedAt: -1 }),
     users.createIndex({ 'withdrawals.id': 1 }), promos.createIndex({ createdAt: -1 }), users.createIndex({ lastSeen: -1 }), users.createIndex({ crashSeen: -1 }), users.createIndex({ balance: -1, joinedAt: 1 }),
@@ -209,7 +204,7 @@ async function connect() {
     treasureC.createIndex({ uid: 1 }, { unique: true, partialFilterExpression: { act: 1 } }), // لعبة جارية واحدة فقط لكل مستخدم
     treasureC.createIndex({ uid: 1, at: -1 }), treasureC.createIndex({ doneAt: 1 }, { expireAfterSeconds: 30 * 86400 }),
     crashBets.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }), crashC.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }),
-    adImps.createIndex({ uid: 1, at: -1 }),
+    adImps.createIndex({ uid: 1, at: -1 }), adImps.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }),
     supportC.createIndex({ lastAt: -1 }), supportC.createIndex({ unreadAdmin: 1 }),
   ]);
   await seedTasks();
@@ -284,8 +279,8 @@ async function RAW() {
   cfgCache = { at: Date.now(), v };
   return v;
 }
-// المكافأة/الحد اليومي/الفاصل تأتي من إعدادات الأدمن المحفوظة (الافتراضي من البيئة)؛ الـPlacement ووضع الاختبار من البيئة دائمًا
-const adsOf = (a) => ({ ...a, placementId: CLEANADS_PLACEMENT_ID, test: CLEANADS_TEST });
+// المكافأة/الحد اليومي/الفاصل تأتي من إعدادات الأدمن المحفوظة (الافتراضي من البيئة)
+const adsOf = (a) => ({ ...a });
 const CFG = async () => { const c = await RAW(); return { ...c, ads: adsOf(c.ads), methods: (c.methods || []).filter((m) => m.enabled !== false) }; };
 
 const mkUser = (id, o = {}) => ({
@@ -598,64 +593,41 @@ app.all('/postback/adblue', limiter('postback', 300, 60000), wrap(async (req, re
   return res.status(200).send('ok');
 }));
 
-/* ═══════════════ Reward Callback من CleanAds ═══════════════
-   يُسجَّل في لوحة CleanAds (Placement pl_9NsXb2HuwNOD) الرابط:  https://<دومين-Railway>/callback/cleanads
-   يستقبل: imp_id, placement_id, user_id, user_verified, ts, sig (GET بالـquery أو POST)
-   التوقيع: HMAC_SHA256(callback_secret, "imp_id:user_id:ts") — يُقارَن بـ timingSafeEqual
-   الحماية: توقيع صحيح + عمر الإشعار ≤ 3600 ثانية + مطابقة Placement + قيد فريد على imp_id (مجموعة adImpressions)
-            + الحد اليومي والفاصل الزمني يُفرضان ذرّيًا داخل نفس تحديث الرصيد.
-   المكافأة تُمنح هنا فقط — نجاح ad.show() في الواجهة لا يكفي أبدًا. خارج /api عمدًا (طلبات من خوادم CleanAds). */
 const AD_REF = 'مشاهدة إعلان';
 
-/** يقارن التوقيع (hex أو base64) مع HMAC المتوقَّع بزمن ثابت */
-function cleanAdsSigOk(sig, expected) {
-  const given = /^[0-9a-f]{64}$/i.test(sig) ? Buffer.from(sig, 'hex') : (/^[A-Za-z0-9+/_-]{43}=?$/.test(sig) ? Buffer.from(sig, 'base64') : null);
-  return !!given && given.length === expected.length && crypto.timingSafeEqual(given, expected);
-}
+/* ═══════════════ Postback من Monetag ═══════════════
+   الرابط في لوحة Monetag:  https://<دومين-الخادم>/postback/monetag?key=<MONETAG_POSTBACK_KEY>&ymid={ymid}&telegram_id={telegram_id}&event_type={event_type}&reward_event_type={reward_event_type}&zone_id={zone_id}&estimated_price={estimated_price}
+   الحماية: مفتاح سري + ymid = توكن أصدره /api/ads/start (لمرة واحدة، صلاحية ساعة) + تطابق telegram_id مع صاحب التوكن
+            + المكافأة فقط عند event_type=impression وreward_event_type=valued + الحد اليومي والفاصل داخل نفس التحديث الذرّي. */
+const monetagKeyOk = (k) => {
+  const a = crypto.createHash('sha256').update(String(k || '')).digest(), b = crypto.createHash('sha256').update(MONETAG_KEY).digest();
+  return crypto.timingSafeEqual(a, b);
+};
 
-/** يتحقق من حقول الإشعار والتوقيع والعمر والـPlacement. يعيد { ok:true, ... } أو { ok:false, status, code } */
-function checkCleanAdsCallback(q, nowMs = Date.now()) {
-  if (!CLEANADS_CALLBACK_SECRET) return { ok: false, status: 503, code: 'not_configured' };
-  const impId = String(q.imp_id ?? '').trim(), userId = String(q.user_id ?? '').trim();
-  const tsRaw = String(q.ts ?? '').trim(), sig = String(q.sig ?? '').trim(), placement = String(q.placement_id ?? '').trim();
-  if (!impId || !userId || !tsRaw || !sig) return { ok: false, status: 400, code: 'bad_request' };
-  if (!/^[\w.:-]{1,128}$/.test(impId) || !/^\d{1,13}$/.test(tsRaw) || userId.length > 64) return { ok: false, status: 400, code: 'bad_request' };
-  const expected = crypto.createHmac('sha256', CLEANADS_CALLBACK_SECRET).update(`${impId}:${userId}:${tsRaw}`).digest();
-  if (!cleanAdsSigOk(sig, expected)) return { ok: false, status: 401, code: 'bad_signature' };
-  const n = Number(tsRaw), secs = n > 1e11 ? Math.floor(n / 1000) : n; // ts بالثواني (يُقبل ms احتياطًا)
-  const age = nowMs / 1000 - secs;
-  if (age > CLEANADS_MAX_AGE) return { ok: false, status: 400, code: 'expired' };
-  if (age < -300) return { ok: false, status: 400, code: 'bad_ts' };
-  if (placement !== CLEANADS_PLACEMENT_ID) return { ok: false, status: 400, code: 'bad_placement' };
-  return { ok: true, impId, userId, secs, placement, verified: /^(1|true|yes)$/i.test(String(q.user_verified ?? '').trim()) };
-}
+app.all('/postback/monetag', limiter('monetag', 600, 60000), wrap(async (req, res) => {
+  const q = { ...req.query, ...(req.body || {}) }, now = Date.now();
+  if (!monetagKeyOk(q.key)) return res.status(401).json({ ok: false, code: 'bad_key' });
+  const done = (reason, rewarded = false) => res.status(200).json({ ok: true, rewarded, ...(reason ? { reason } : {}) }); // 200 دائمًا بعد التحقق من المفتاح
+  const token = String(q.ymid ?? '').trim(), tg = String(q.telegram_id ?? '').trim();
+  const evt = String(q.event_type ?? '').trim().toLowerCase(), rev = String(q.reward_event_type ?? '').trim().toLowerCase();
+  if (!/^[a-f0-9]{24}$/.test(token)) return done('bad_ymid');
+  if (evt !== 'impression') return done('not_impression');
 
-app.all('/callback/cleanads', limiter('cleanads', 600, 60000), wrap(async (req, res) => {
-  const now = Date.now();
-  const c = checkCleanAdsCallback({ ...req.query, ...(req.body || {}) }, now);
-  if (!c.ok) { if (c.code === 'not_configured') console.error('cleanads: CLEANADS_CALLBACK_SECRET غير مضبوط'); return res.status(c.status).json({ ok: false, code: c.code }); }
-  const skip = (reason) => res.status(200).json({ ok: true, rewarded: false, reason }); // 200 حتى لا يعيد CleanAds الإرسال بلا فائدة
+  const imp = await adImps.findOne({ _id: token });
+  if (!imp) return done('unknown_token');
+  if (/^\d{1,15}$/.test(tg) && Number(tg) !== imp.uid) return done('user_mismatch');
+  if (imp.status !== 'started') return done('duplicate');
+  if (now - imp.at > ADS_TOKEN_TTL * 1000) { await adImps.updateOne({ _id: token, status: 'started' }, { $set: { status: 'rejected', reason: 'expired' } }); return done('expired'); }
+  if (rev !== 'valued') { await adImps.updateOne({ _id: token, status: 'started' }, { $set: { status: 'rejected', reason: 'non_valued' } }); return done('non_valued'); }
+  // أول من يغيّر الحالة إلى processing يصرف المكافأة (يمنع التكرار المتزامن)
+  if ((await adImps.updateOne({ _id: token, status: 'started' }, { $set: { status: 'processing', price: Number(q.estimated_price) || 0, at2: now } })).modifiedCount !== 1) return done('duplicate');
 
-  if (CLEANADS_REQUIRE_VERIFIED && !c.verified) return skip('unverified');
-  const uid = /^\d{1,15}$/.test(c.userId) ? Number(c.userId) : 0;
-  if (!Number.isSafeInteger(uid) || uid <= 0) return skip('no_user');
-  const u = await getUser(uid);
-  if (!u) return skip('no_user');
-  if (u.banned) return skip('banned');
-
-  // قيد فريد على imp_id: أول من يسجّله يصرف المكافأة. سجل عالق بحالة processing (انقطاع) يُستعاد بعد 60 ثانية
-  let own = false;
-  try { await adImps.insertOne({ _id: c.impId, uid, placement: c.placement, ts: c.secs, verified: c.verified, at: now, status: 'processing' }); own = true; }
-  catch (e) {
-    if (e?.code !== 11000) throw e;
-    own = (await adImps.updateOne({ _id: c.impId, status: 'processing', at: { $lt: now - 60000 } }, { $set: { at: now } })).modifiedCount === 1;
-    if (!own) return skip('duplicate');
-  }
-
+  const uid = imp.uid;
   try {
+    const u = await getUser(uid);
+    if (!u || u.banned) { await adImps.updateOne({ _id: token }, { $set: { status: 'rejected', reason: 'no_user' } }); return done('no_user'); }
     const a = (await CFG()).ads, ap = `adDays.${dayKey(now)}`;
-    if (!a.enabled) { await adImps.updateOne({ _id: c.impId }, { $set: { status: 'rejected', reason: 'ads_disabled' } }); return skip('ads_disabled'); }
-    // الحد اليومي والفاصل الزمني داخل فلتر نفس التحديث الذرّي الذي يضيف الرصيد
+    if (!a.enabled) { await adImps.updateOne({ _id: token }, { $set: { status: 'rejected', reason: 'ads_disabled' } }); return done('ads_disabled'); }
     const nu = await credit(
       { _id: uid, banned: { $ne: true }, [ap]: { $not: { $gte: a.dailyLimit } }, lastAd: { $not: { $gt: now - a.cooldown * 1000 } } },
       'gift', a.reward, { ref: AD_REF },
@@ -664,13 +636,13 @@ app.all('/callback/cleanads', limiter('cleanads', 600, 60000), wrap(async (req, 
     if (!nu) {
       const cur = (await getUser(uid)) || {};
       const reason = ((cur.adDays || {})[dayKey(now)] || 0) >= a.dailyLimit ? 'daily_limit' : 'cooldown';
-      await adImps.updateOne({ _id: c.impId }, { $set: { status: 'rejected', reason } });
-      return skip(reason);
+      await adImps.updateOne({ _id: token }, { $set: { status: 'rejected', reason } });
+      return done(reason);
     }
-    await adImps.updateOne({ _id: c.impId }, { $set: { status: 'rewarded', reward: a.reward, rewardedAt: Date.now() } });
-    return res.status(200).json({ ok: true, rewarded: true });
+    await adImps.updateOne({ _id: token }, { $set: { status: 'rewarded', reward: a.reward, rewardedAt: Date.now() } });
+    return done('', true);
   } catch (e) {
-    await adImps.deleteOne({ _id: c.impId, status: 'processing' }).catch(() => {}); // فشل مؤقت: يُسمح بإعادة الإرسال
+    await adImps.updateOne({ _id: token, status: 'processing' }, { $set: { status: 'started' } }).catch(() => {}); // فشل مؤقت: يُسمح بإعادة إرسال Postback
     throw e;
   }
 }));
@@ -907,15 +879,16 @@ U.post('/promo/redeem', limiter('promo', 10, 60000, (r) => r.u.id), wrap(async (
   return { profile: await profileOf(nu), reward: p.reward };
 }));
 
-// POST /api/ads/start — فحص مسبق فقط قبل عرض إعلان CleanAds (مفعّل؟ الحد اليومي؟ الفاصل؟). لا يمنح مكافأة.
-// المكافأة تصل حصرًا عبر /callback/cleanads بعد توقيع CleanAds، والحد والفاصل يُفرضان هناك أيضًا.
-U.post('/ads/start', wrap(async (req) => {
+// POST /api/ads/start — فحص مسبق قبل عرض إعلان Monetag (مفعّل؟ الحد اليومي؟ الفاصل؟) ويصدر توكنًا لمرة واحدة (يُمرَّر كـ ymid). لا يمنح مكافأة: تصل عبر /postback/monetag.
+U.post('/ads/start', limiter('adsstart', 30, 60000, (r) => r.u.id), wrap(async (req) => {
   const u = req.u, a = (await CFG()).ads, now = Date.now(), done = (u.adDays || {})[dayKey()] || 0;
   if (!a.enabled) fail('ads_disabled', 403);
   if (done >= a.dailyLimit) fail('ads_limit', 409);
   const nextAt = u.lastAd ? u.lastAd + a.cooldown * 1000 : 0;
   if (nextAt && now < nextAt) fail('ads_wait', 429, { wait: Math.ceil((nextAt - now) / 1000) });
-  return { placementId: a.placementId, test: a.test, reward: a.reward, ads: (await profileOf(u)).ads };
+  const token = crypto.randomBytes(12).toString('hex');
+  await adImps.insertOne({ _id: token, uid: u.id, at: now, status: 'started' });
+  return { token, reward: a.reward, ads: (await profileOf(u)).ads };
 }));
 
 // ═══════════════ مسابقة السفر والعمل في هولندا ═══════════════
@@ -1442,11 +1415,11 @@ const ADMIN = {
     if (!/^https:\/\//i.test(base)) fail('bad_value');
     return { url: `${base}/postback/adblue?key=${POSTBACK_KEY}&uid={aff_sub}&offer_id={offer_id}&offer_name={offer_name}&payout={payout}` };
   },
-  // رابط Reward Callback الجاهز للتسجيل في لوحة CleanAds (بلا أسرار — التوقيع بسر CLEANADS_CALLBACK_SECRET)
-  cleanadsCallbackUrl: async (b) => {
+  // رابط Postback الجاهز للصق في لوحة Monetag (يحتوي المفتاح السري — لا تشاركه)
+  monetagPostbackUrl: async (b) => {
     const base = String(b.baseUrl || PUBLIC_URL || '').replace(/\/+$/, '');
     if (!/^https:\/\//i.test(base)) fail('bad_value');
-    return { url: `${base}/callback/cleanads`, placementId: CLEANADS_PLACEMENT_ID, secretSet: !!CLEANADS_CALLBACK_SECRET };
+    return { url: `${base}/postback/monetag?key=${MONETAG_KEY}&ymid={ymid}&telegram_id={telegram_id}&event_type={event_type}&reward_event_type={reward_event_type}&zone_id={zone_id}&estimated_price={estimated_price}` };
   },
   settings: async () => ({ settings: await RAW() }),
   saveSettings: async (b) => {
@@ -1535,7 +1508,7 @@ app.post('/api/admin/:action', limiter('admin', 60, 60000), (req, res, next) => 
 app.use('/api', U);
 
 /* ───────────── 404 + معالج الأخطاء (HTTP مناسب + {code,message}) ───────────── */
-const MSG = { cpa_pending: 'لم يصل تأكيد إتمام العرض بعد', not_joined: 'لم يتم التحقق من تنفيذ المهمة', ads_pending: 'لم تكتمل مدة الإعلان بعد', ads_wait: 'انتظر قبل الإعلان التالي', not_telegram: 'افتح التطبيق من داخل تيليجرام', bad_session: 'جلسة غير صالحة', expired: 'انتهت الجلسة', banned: 'الحساب محظور', not_found: 'غير موجود', contest_not_met: 'لم تكتمل شروط المسابقة بعد', rate_limited: 'طلبات كثيرة، حاول لاحقًا' };
+const MSG = { cpa_pending: 'لم يصل تأكيد إتمام العرض بعد', not_joined: 'لم يتم التحقق من تنفيذ المهمة', ads_pending: 'لم تكتمل مدة الإعلان بعد', ads_wait: 'انتظر قبل الإعلان التالي', ads_limit: 'وصلت للحد اليومي من الإعلانات', ads_disabled: 'الإعلانات متوقفة مؤقتًا', not_telegram: 'افتح التطبيق من داخل تيليجرام', bad_session: 'جلسة غير صالحة', expired: 'انتهت الجلسة', banned: 'الحساب محظور', not_found: 'غير موجود', contest_not_met: 'لم تكتمل شروط المسابقة بعد', rate_limited: 'طلبات كثيرة، حاول لاحقًا' };
 app.use((req, res) => res.status(404).json({ success: false, code: 'not_found', message: 'المسار غير موجود' }));
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   if (err instanceof AppError) return res.status(err.status).json({ success: false, code: err.code, message: MSG[err.code] || err.code, ...err.extra });
