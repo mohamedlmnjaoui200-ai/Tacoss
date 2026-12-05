@@ -104,7 +104,7 @@ const POSTBACK_KEY = process.env.POSTBACK_KEY || derive('postback').slice(0, 32)
 // CLEANADS_CALLBACK_SECRET: سر التوقيع من لوحة CleanAds — يوضع في متغيرات Railway فقط. بدونه يرفض الخادم كل إشعارات المكافأة.
 // CLEANADS_PLACEMENT_ID: معرّف الـPlacement (الافتراضي معرّف المشروع). CLEANADS_TEST=1 لوضع الاختبار (test:true في SDK) ثم احذفه/اجعله 0 عند الإطلاق.
 // CLEANADS_REQUIRE_VERIFIED=1 (اختياري): لا تُمنح المكافأة إلا إذا كان user_verified في الإشعار true/1.
-// ADS_REWARD / ADS_DAILY_LIMIT / ADS_COOLDOWN: مكافأة الإعلان بالدولار والحد اليومي لكل مستخدم والفاصل بالثواني (يُفرض من الخادم ويتجاوز أي قيمة قديمة محفوظة في لوحة الأدمن).
+// ADS_REWARD / ADS_DAILY_LIMIT / ADS_COOLDOWN (اختيارية): قيم افتراضية فقط (مكافأة الإعلان بالدولار · الحد اليومي لكل مستخدم · الفاصل بالثواني). الأدمن يغيّرها من لوحة الإدارة ← الإعدادات ← الإعلانات وما يحفظه هناك هو المعتمد.
 const CLEANADS_PLACEMENT_ID = (process.env.CLEANADS_PLACEMENT_ID || 'pl_9NsXb2HuwNOD').trim();
 const CLEANADS_CALLBACK_SECRET = process.env.CLEANADS_CALLBACK_SECRET || '';
 const CLEANADS_TEST = process.env.CLEANADS_TEST === '1';
@@ -138,7 +138,7 @@ const DEFAULT_CONFIG = {
   dailyGoal: 3,
   chestReward: 0.3,
   milestones: [{ friends: 5, bonus: 2 }, { friends: 10, bonus: 5 }, { friends: 25, bonus: 15 }, { friends: 50, bonus: 40 }],
-  // ads (CleanAds): enabled فقط يُدار من لوحة الأدمن. reward/dailyLimit/cooldown تُفرض من متغيرات البيئة (ADS_REWARD/ADS_DAILY_LIMIT/ADS_COOLDOWN) داخل CFG()
+  // ads (CleanAds): enabled/reward/dailyLimit/cooldown تُدار من لوحة الأدمن (القيم هنا افتراضية من متغيرات البيئة). placementId/test يفرضهما الخادم من البيئة
   ads: { enabled: true, reward: ADS_REWARD, dailyLimit: ADS_DAILY_LIMIT, cooldown: ADS_COOLDOWN, placementId: CLEANADS_PLACEMENT_ID, test: CLEANADS_TEST },
   // crash: لعبة الصاروخ التجريبية — enabled = إظهار زر اللعبة · startBalance = الرصيد التجريبي الابتدائي · minBet/maxBet = حدود الرهان · waitSec = الانتظار بين الجولات (ثانية) · rtp = نسبة العائد للاعب %
   //        الحد الأقصى للمضاعف ثابت 22× (CRASH_CAP) · الرهان من 0.3 إلى 1000 · rtp=88 يعني ميزة معلنة للمنصة 12% على كل الرهانات
@@ -284,8 +284,8 @@ async function RAW() {
   cfgCache = { at: Date.now(), v };
   return v;
 }
-// قيم الإعلانات الحاسمة (المكافأة/الحد/الفاصل/الـPlacement) من متغيرات البيئة دائمًا — لا تتأثر بإعدادات قديمة محفوظة في قاعدة البيانات
-const adsOf = (a) => ({ ...a, reward: ADS_REWARD, dailyLimit: ADS_DAILY_LIMIT, cooldown: ADS_COOLDOWN, placementId: CLEANADS_PLACEMENT_ID, test: CLEANADS_TEST });
+// المكافأة/الحد اليومي/الفاصل تأتي من إعدادات الأدمن المحفوظة (الافتراضي من البيئة)؛ الـPlacement ووضع الاختبار من البيئة دائمًا
+const adsOf = (a) => ({ ...a, placementId: CLEANADS_PLACEMENT_ID, test: CLEANADS_TEST });
 const CFG = async () => { const c = await RAW(); return { ...c, ads: adsOf(c.ads), methods: (c.methods || []).filter((m) => m.enabled !== false) }; };
 
 const mkUser = (id, o = {}) => ({
