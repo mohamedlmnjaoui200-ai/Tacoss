@@ -112,6 +112,7 @@ const CLEANADS_REQUIRE_VERIFIED = process.env.CLEANADS_REQUIRE_VERIFIED === '1';
 const CLEANADS_MAX_AGE = 3600; // ثانية — يُرفض أي إشعار أقدم من ذلك (وفق التوثيق)
 const envNum = (k, d, min, max) => { const n = Number(process.env[k]); return Number.isFinite(n) && n >= min && n <= max ? n : d; };
 const MONETAG_ZONE_ID = (process.env.MONETAG_ZONE_ID || '12092133').trim();
+const MONETAG_POSTBACK_KEY = (process.env.MONETAG_POSTBACK_KEY || '').trim();
 const ADS_REWARD = envNum('ADS_REWARD', 0.02, 0, 100);
 const ADS_DAILY_LIMIT = Math.round(envNum('ADS_DAILY_LIMIT', 50, 1, 10000));
 const ADS_DURATION = Math.round(envNum('ADS_DURATION', 15, 3, 180));
@@ -618,6 +619,29 @@ app.all('/postback/adblue', limiter('postback', 300, 60000), wrap(async (req, re
   await users.updateOne({ _id: uid, [`${p}.status`]: { $exists: false } }, { $set: { [`${p}.status`]: 'started', [`${p}.verifyAt`]: 0 } });
   await users.updateOne({ _id: uid, [`${p}.status`]: 'started' }, { $set: { [`${p}.cpaVerified`]: now } });
   console.log(`[postback] verified user ${uid} offer ${offerId} task ${t._id}`);
+  return res.status(200).send('ok');
+}));
+
+/* ═══════════════ Postback من Monetag ═══════════════
+   يستقبل إشعارات Monetag على /postback/monetag (key=MONETAG_POSTBACK_KEY)
+   يسجّل الإشعار في adImpressions دون صرف مزدوج (المكافأة تُصرف ذرّيًا عبر /api/ads/claim) ويعيد 200 ok
+   حتى يعتمد Monetag SDK المشاهدة بنجاح ولا يرفض الوعد عند عودة المستخدم. */
+app.all('/postback/monetag', limiter('monetagpb', 600, 60000), wrap(async (req, res) => {
+  const q = { ...req.query, ...(req.body || {}) };
+  if (MONETAG_POSTBACK_KEY && !safeEq(String(q.key || ''), MONETAG_POSTBACK_KEY)) fail('unauthorized', 403);
+  const ymid = String(q.ymid || '').trim().slice(0, 128);
+  const uid = Number(q.telegram_id || q.uid || 0) || 0;
+  const eventType = String(q.event_type || 'impression').trim().slice(0, 32);
+  const rewardType = String(q.reward_event_type || '').trim().slice(0, 32);
+  const zoneId = String(q.zone_id || '').trim().slice(0, 32);
+  const subZoneId = String(q.sub_zone_id || '').trim().slice(0, 32);
+  const price = Number(q.estimated_price) || 0;
+  const id = ymid ? `monetag:${ymid}:${eventType}` : `monetag:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    await adImps.insertOne({ _id: id, provider: 'monetag', ymid, uid, eventType, rewardType, zoneId, subZoneId, price, at: Date.now() });
+  } catch (e) {
+    if (e?.code !== 11000) throw e;
+  }
   return res.status(200).send('ok');
 }));
 
