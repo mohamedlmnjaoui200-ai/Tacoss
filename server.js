@@ -57,11 +57,27 @@
      POST /api/treasure/start         {amount}  يخصم الرهان ويختار الخادم موضع القنبلة سرًّا (crypto.randomInt)
      POST /api/treasure/pick          {index 0..8}  يفتح خريطة: آمنة ← يرتفع المضاعف، القنبلة ← خسارة (تُكشف القنبلة بعد انتهاء الجولة فقط)
      POST /api/treasure/cashout       يسحب عند المضاعف الحالي (بعد خريطة آمنة واحدة على الأقل)
+     GET  /api/superapp/state         جلب الحالة الموحّدة لجميع أنظمة السوبر آب الـ 16 + الرصيد الفعلي
+     POST /api/superapp/store/redeem  استبدال منتج من المتجر الرقمي (بأسعار الخادم فقط وخصم ذرّي)
+     POST /api/superapp/vault/lock · vault/claim   إيداع وفك خزنة العائد الذكي (VIP Yield Vault)
+     POST /api/superapp/squads/join · leave · create   العشائر والدوريات الأسبوعية
+     POST /api/superapp/miner/claim · boosters/buy     المُعدّن التلقائي ومتجر الترقية
+     POST /api/superapp/network/claim · cashback/claim عمولات الشبكة والكاش باك ذرّيًا
+     POST /api/superapp/pvp/settle                     حلبة مبارزات 1 ضد 1 (حسم خادمي بـ crypto.randomInt)
+     POST /api/superapp/sponsors/create                بوابة المعلنين الذاتية (روابط https آمنة فقط)
+     POST /api/superapp/season/claim · claim-all · unlock-vip  تذكرة الموسم (30 مستوى)
+     POST /api/superapp/predictions/bet · resolve      التوقعات الحية (حسم خادمي بـ crypto.randomInt)
+     POST /api/superapp/jackpot/contribute             صندوق الجائزة العالمية (تبريد 5ث + حد يومي في DB)
+     POST /api/superapp/auction/bid                    المزاد اليومي (CAS ذرّي + استرجاع فوري للمزايد السابق)
+     POST /api/superapp/lootbox/open                   صناديق الحظ المتدرجة (أوزان خادمية متوازنة)
+     POST /api/superapp/autopayout/save                إعدادات السحب التلقائي (TRC20 / RIB / IBAN)
+     POST /api/superapp/drops/claim · bossraid/step    العروض الخاطفة وتحديات الزعيم المتسلسلة
    الإدارة (POST /api/admin/:action — ترويسة x-admin-token ما عدا login)
      login · stats · online (النشطون الآن) · users · user · balance · ban · delete · webhook
      withdrawals · withdrawal · settings · saveSettings (تشمل ads و crash — لعبة الصاروخ و treasure — لعبة الكنز)
      tasks · saveTask · deleteTask · promos · savePromo · deletePromo
      supportUnread · supportList · supportThread · supportReply · supportDelete   (الدعم الفني — والمستخدم: GET /api/support/state · POST /api/support/send)
+     superappStats · superappOrders · superappOrder · superappCampaigns   (إدارة طلبات المتجر الرقمي والحملات وإحصاءات السوبر آب)
      simInvite · reset   (تجريبيان — يعملان فقط مع ADMIN_DEMO_TOOLS=1)
    ════════════════════════════════════════════════════════════════════════ */
 'use strict';
@@ -188,6 +204,7 @@ const fail = (code, status = 400, extra = {}) => { throw new AppError(code, stat
    كل تعديل على الرصيد يتم بتحديث ذرّي واحد (pipeline update) مع شرط في الفلتر،
    فلا يمكن لطلبين متزامنين خصم نفس الرصيد مرتين أو استلام نفس المكافأة مرتين. */
 let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, cpaC, adImps;
+let superOrders, superVaults, superSquads, superCampaigns, superAuction, superJackpot, superDrops, superPreds, superIdem, superRefunds;
 
 async function seedTasks() {
   const first = await metaC.updateOne({ _id: 'seeded' }, { $setOnInsert: { at: Date.now() } }, { upsert: true });
@@ -204,6 +221,16 @@ async function connect() {
   settingsC = db.collection('settings'); metaC = db.collection('meta');
   crashC = db.collection('crashRounds'); crashBets = db.collection('crashBets'); treasureC = db.collection('treasureGames'); supportC = db.collection('support'); cpaC = db.collection('cpaConversions');
   adImps = db.collection('adImpressions'); // _id = imp_id من CleanAds (فريد) → يمنع تكرار المكافأة
+  superOrders = db.collection('superappOrders');
+  superVaults = db.collection('superappVaults');
+  superSquads = db.collection('superappSquads');
+  superCampaigns = db.collection('superappCampaigns');
+  superAuction = db.collection('superappAuctions');
+  superJackpot = db.collection('superappJackpot');
+  superDrops = db.collection('superappDrops');
+  superPreds = db.collection('superappPredictions');
+  superIdem = db.collection('superappIdem');
+  superRefunds = db.collection('superappRefunds');
   await Promise.all([
     users.createIndex({ invitedBy: 1 }), users.createIndex({ totalEarned: -1 }), users.createIndex({ joinedAt: -1 }),
     users.createIndex({ 'withdrawals.id': 1 }), promos.createIndex({ createdAt: -1 }), users.createIndex({ lastSeen: -1 }), users.createIndex({ crashSeen: -1 }), users.createIndex({ balance: -1, joinedAt: 1 }),
@@ -213,8 +240,16 @@ async function connect() {
     crashBets.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }), crashC.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }),
     adImps.createIndex({ uid: 1, at: -1 }),
     supportC.createIndex({ lastAt: -1 }), supportC.createIndex({ unreadAdmin: 1 }),
+    superOrders.createIndex({ uid: 1, at: -1 }), superOrders.createIndex({ status: 1, at: -1 }),
+    superVaults.createIndex({ uid: 1, status: 1, maturesAt: 1 }),
+    superSquads.createIndex({ score: -1 }),
+    superCampaigns.createIndex({ uid: 1, at: -1 }), superCampaigns.createIndex({ status: 1, at: -1 }),
+    superPreds.createIndex({ uid: 1, status: 1, at: -1 }),
+    superIdem.createIndex({ createdAt: 1 }, { expireAfterSeconds: 24 * 3600 }),
+    superRefunds.createIndex({ status: 1, at: 1 }),
   ]);
   await seedTasks();
+  await seedSuperApp();
   await ensureWebhook().catch((e) => console.error('setWebhook:', e.message));
   return client;
 }
@@ -485,7 +520,7 @@ app.use((req, res, next) => { // CORS لدومين التطبيق فقط
   const o = req.headers.origin;
   if (o && (ALLOWED.includes('*') || ALLOWED.includes(o))) {
     res.setHeader('Access-Control-Allow-Origin', o); res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-telegram-init-data, x-admin-token');
+    res.setHeader('Access-Control-Allow-Headers', DEV_MODE ? 'Content-Type, x-telegram-init-data, x-admin-token, Idempotency-Key, x-dev-user-id' : 'Content-Type, x-telegram-init-data, x-admin-token, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'); res.setHeader('Access-Control-Max-Age', '86400');
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
@@ -1363,6 +1398,947 @@ U.post('/support/send', limiter('supsend', 20, 60000, (req) => req.u.id), wrap(a
   return { messages: supPub(await supportC.findOne({ _id: u.id })) };
 }));
 
+
+/* ═══════════════ أنظمة السوبر آب الـ 16 (/api/superapp/*) ═══════════════
+   • كل الأسعار والمكافآت والاحتمالات مرجعها الخادم فقط (لا يُعتمد على أي مبلغ أو نتيجة من العميل).
+   • كل عملية مالية ذرّية مع حماية منع التكرار (superappIdem بتقادم 24 ساعة) وحدود معدّل لكل مستخدم.
+   • أخطاء المنطق (منتج/خزنة غير موجودة...) تعيد 400/409 (وليس 404) حتى لا يرجع العميل للوضع التجريبي المحلي.
+   • كل مسار يعيد { ok: true, balance, state, ... } بنفس بنية الواجهة تمامًا. */
+
+const SA_STORE_CATALOG = [
+  { id: 'tg_stars_50', cat: 'telegram', name: '50 نجمة تيليجرام', price: 1.2 },
+  { id: 'tg_stars_250', cat: 'telegram', name: '250 نجمة تيليجرام', price: 5.5 },
+  { id: 'tg_prem_1m', cat: 'telegram', name: 'تيليجرام بريميوم (شهر)', price: 4.5 },
+  { id: 'tg_prem_3m', cat: 'telegram', name: 'تيليجرام بريميوم (3 أشهر)', price: 12.5 },
+  { id: 'ff_100', cat: 'games', name: 'Free Fire · 110 جوهرة', price: 1.5 },
+  { id: 'ff_520', cat: 'games', name: 'Free Fire · 530 جوهرة', price: 5.8 },
+  { id: 'pubg_60', cat: 'games', name: 'PUBG Mobile · 60 UC', price: 1.2 },
+  { id: 'pubg_325', cat: 'games', name: 'PUBG Mobile · 325 UC', price: 5.2 },
+  { id: 'gplay_5', cat: 'cards', name: 'بطاقة Google Play $5', price: 5.2 },
+  { id: 'gplay_10', cat: 'cards', name: 'بطاقة Google Play $10', price: 10.2 },
+  { id: 'mobile_topup', cat: 'telecom', name: 'شحن رصيد الهاتف ($3)', price: 3.1 },
+  { id: 'netflix_1m', cat: 'cards', name: 'قسيمة Netflix شهرية', price: 7.9 },
+];
+const SA_STORE_MAP = Object.fromEntries(SA_STORE_CATALOG.map((x) => [x.id, x]));
+
+const SA_VAULT_PLANS = [
+  { id: 'v7', days: 7, rate: 0.06, label: 'خزنة 7 أيام', min: 2 },
+  { id: 'v15', days: 15, rate: 0.14, label: 'خزنة 15 يوماً', min: 5 },
+  { id: 'v30', days: 30, rate: 0.30, label: 'خزنة 30 يوماً', min: 10 },
+];
+const SA_VAULT_MAP = Object.fromEntries(SA_VAULT_PLANS.map((x) => [x.id, x]));
+const SA_MAX_VAULT = 10000;
+
+const SA_BOOSTERS = [
+  { id: 'vip_pass_30', name: 'بطاقة VIP الشهرية', price: 4.9, durationDays: 30 },
+  { id: 'miner_upgrade', name: 'ترقية المُعدّن التلقائي', price: 2.5, durationDays: 0 },
+  { id: 'task_x2_24h', name: 'مضاعف المهام ×2 (24س)', price: 1.2, durationDays: 1 },
+  { id: 'streak_shield', name: 'درع حماية السلسلة', price: 0.9, durationDays: 14 },
+];
+const SA_BOOSTER_MAP = Object.fromEntries(SA_BOOSTERS.map((x) => [x.id, x]));
+
+const SA_DEFAULT_SQUADS = [
+  { _id: 'sq_obsidian', id: 'sq_obsidian', name: 'نخبة أوبسيديان', tag: 'OBS', league: 'obsidian', members: 142, score: 48250, pool: 250, color: '#f5b942', channel: 'https://t.me/MoneySlayerVIP' },
+  { _id: 'sq_atlas', id: 'sq_atlas', name: 'فرسان الأطلس', tag: 'ATL', league: 'diamond', members: 118, score: 39400, pool: 150, color: '#2fe0a0', channel: 'https://t.me/AtlasEarners' },
+  { _id: 'sq_nile', id: 'sq_nile', name: 'صقور النيل', tag: 'NIL', league: 'diamond', members: 96, score: 31800, pool: 150, color: '#4da3ff', channel: 'https://t.me/NileSlayers' },
+  { _id: 'sq_gulf', id: 'sq_gulf', name: 'رواد الخليج', tag: 'GLF', league: 'gold', members: 84, score: 24900, pool: 80, color: '#b975ff', channel: 'https://t.me/GulfProfitHub' },
+  { _id: 'sq_cedar', id: 'sq_cedar', name: 'أبطال الشام', tag: 'SHM', league: 'silver', members: 63, score: 16200, pool: 40, color: '#ff5d82', channel: 'https://t.me/ShamSquad' },
+];
+
+const SA_SEASON_LEVELS = Array.from({ length: 30 }, (_, idx) => {
+  const lv = idx + 1;
+  return {
+    level: lv,
+    xpNeeded: lv * 100,
+    freeCash: lv % 5 === 0 ? floor2(lv * 0.08) : 0,
+    vipCash: lv % 5 === 0 ? floor2(lv * 0.28) : 0,
+  };
+});
+const SA_SEASON_MAP = Object.fromEntries(SA_SEASON_LEVELS.map((x) => [x.level, x]));
+const SA_VIP_SEASON_COST = 4.99;
+
+// أوزان صناديق الحظ المتوازنة اقتصاديًا (~88%–90% RTP، مثل الكراش والكنز)
+const SA_LOOT_BOXES = [
+  {
+    id: 'bronze_box', name: 'صندوق البرونز', cost: 0.5,
+    rewards: [
+      { label: '+$0.32 رصيد فوري', rarity: 'common', weight: 54, cash: 0.32, xp: 20 },
+      { label: '+$0.60 رصيد فوري', rarity: 'rare', weight: 28, cash: 0.60, xp: 40 },
+      { label: '+150 XP VIP', rarity: 'rare', weight: 11, cash: 0, xp: 150 },
+      { label: '+$1.50 جائزة أسطورية!', rarity: 'legendary', weight: 7, cash: 1.50, xp: 100 },
+    ],
+  },
+  {
+    id: 'gold_box', name: 'الصندوق الذهبي', cost: 2.0,
+    rewards: [
+      { label: '+$1.15 رصيد فوري', rarity: 'common', weight: 64, cash: 1.15, xp: 50 },
+      { label: '+$2.20 رصيد فوري', rarity: 'rare', weight: 24, cash: 2.20, xp: 90 },
+      { label: '+$3.50 جائزة ملحمية', rarity: 'epic', weight: 9, cash: 3.50, xp: 140 },
+      { label: '+$7.00 الجائزة الذهبية!', rarity: 'legendary', weight: 3, cash: 7.00, xp: 250 },
+    ],
+  },
+  {
+    id: 'obsidian_box', name: 'صندوق أوبسيديان', cost: 5.0,
+    rewards: [
+      { label: '+$2.90 رصيد فوري', rarity: 'common', weight: 65, cash: 2.90, xp: 120 },
+      { label: '+$5.50 رصيد فوري', rarity: 'rare', weight: 23, cash: 5.50, xp: 200 },
+      { label: '+$9.00 جائزة ملحمية', rarity: 'epic', weight: 9, cash: 9.00, xp: 350 },
+      { label: '+$18.00 الجائزة الكبرى!', rarity: 'legendary', weight: 3, cash: 18.00, xp: 600 },
+    ],
+  },
+];
+const SA_BOX_MAP = Object.fromEntries(SA_LOOT_BOXES.map((x) => [x.id, x]));
+
+// التوقعات الحية (احتمال ربح خادمي ~88%–90% RTP عبر crypto.randomInt)
+const SA_PREDICTIONS = [
+  { id: 'pred_btc', cat: 'crypto', title: 'سعر Bitcoin خلال الساعة القادمة', basePrice: 96420, mult: 1.88, winBps: 4700 },
+  { id: 'pred_ton', cat: 'crypto', title: 'سعر Toncoin خلال الساعة القادمة', basePrice: 5.84, mult: 1.92, winBps: 4600 },
+  { id: 'pred_match', cat: 'sports', title: 'قمة الليلة: فوز ريال مدريد أم برشلونة؟', basePrice: null, mult: 2.05, winBps: 4350 },
+];
+const SA_PRED_MAP = Object.fromEntries(SA_PREDICTIONS.map((x) => [x.id, x]));
+
+const SA_FLASH_DROPS = [
+  { _id: 'fd_1', id: 'fd_1', seatsTotal: 50, seatsLeft: 18 },
+  { _id: 'fd_2', id: 'fd_2', seatsTotal: 40, seatsLeft: 11 },
+  { _id: 'fd_3', id: 'fd_3', seatsTotal: 30, seatsLeft: 9 },
+];
+const SA_DROP_IDS = new Set(SA_FLASH_DROPS.map((d) => d.id));
+
+const SA_BOSS_STEPS = [
+  { id: 'br1', cash: 0.05 },
+  { id: 'br2', cash: 0.08 },
+  { id: 'br3', cash: 0.10 },
+  { id: 'br4', cash: 0.12 },
+  { id: 'br5', cash: 0.50, finalChest: true },
+];
+const SA_BOSS_MAP = Object.fromEntries(SA_BOSS_STEPS.map((x) => [x.id, x]));
+
+const SA_JACKPOT_DAILY_CAP = 100;
+const SA_PVP_MIN = 0.25, SA_PVP_MAX = 50, SA_PVP_DAILY_CAP = 40;
+const SA_PRED_MIN = 0.25, SA_PRED_MAX = 100;
+const SA_AUCTION_MIN_INC = 0.5;
+const SA_IDEM_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/* ── أدوات التحقق الأمني للسوبر آب (SSRF + XSS + TRC20/RIB/IBAN + المتجر) ── */
+function saStripCtrl(v, max = 120) {
+  return String(v ?? '').replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, max);
+}
+
+function saIsSafeHttpsUrl(raw) {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s || s.length > 300 || /[\s\u0000-\u001F<>"]/.test(s)) return false;
+  let u;
+  try { u = new URL(s); } catch { return false; }
+  if (u.protocol !== 'https:' || !u.hostname || !u.hostname.includes('.')) return false;
+  if (u.username || u.password) return false;
+  if (u.port && u.port !== '443') return false;
+  const h = u.hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h.startsWith('[')) return false;
+  if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
+  return true;
+}
+
+function saIsValidAutoPayoutDest(raw) {
+  const s = String(raw ?? '').replace(/\s+/g, '');
+  if (!s) return false;
+  return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(s)
+    || /^\d{24}$/.test(s)
+    || /^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/i.test(s);
+}
+
+function saValidateStoreTarget(cat, raw) {
+  const s = saStripCtrl(raw, 120);
+  if (!s) return { ok: false, code: 'bad_value' };
+  if (cat === 'telegram' && !/^@?[A-Za-z0-9_]{5,32}$/.test(s)) return { ok: false, code: 'bad_value' };
+  if (cat === 'games' && !/^\d{5,16}$/.test(s)) return { ok: false, code: 'bad_value' };
+  if (cat === 'telecom') {
+    const digits = s.replace(/[\s\-()+]/g, '');
+    if (!/^\d{8,15}$/.test(digits)) return { ok: false, code: 'bad_value' };
+  }
+  if (cat === 'cards' && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) || s.length > 120)) return { ok: false, code: 'bad_value' };
+  return { ok: true, value: s };
+}
+
+function saRollWeighted(rewards) {
+  const totalW = rewards.reduce((a, r) => a + r.weight, 0);
+  let roll = crypto.randomInt(0, totalW);
+  for (const r of rewards) {
+    roll -= r.weight;
+    if (roll < 0) return r;
+  }
+  return rewards[0];
+}
+
+/** تهيئة مجموعات السوبر آب المشتركة مرة واحدة (آمن مع Serverless) */
+async function seedSuperApp() {
+  const now = Date.now();
+  await Promise.all([
+    ...SA_DEFAULT_SQUADS.map((sq) => superSquads.updateOne({ _id: sq._id }, { $setOnInsert: { ...sq, createdAt: now } }, { upsert: true })),
+    superJackpot.updateOne({ _id: 'global' }, { $setOnInsert: { currentTasks: 38420, targetTasks: 50000, prizePoolUsd: 1000, updatedAt: now } }, { upsert: true }),
+    superAuction.updateOne({ _id: 'daily' }, {
+      $setOnInsert: {
+        item: 'اشتراك Telegram Premium (سنة كاملة) + $10 رصيد',
+        currentBid: 18.5, topBidderId: 0, topBidderName: 'طارق VIP', bidsCount: 24, status: 'active',
+        endsAt: now + 24 * 3600 * 1000,
+        bidHistory: [
+          { uid: 0, who: 'طارق VIP', amount: 18.5, at: now - 4 * 60000 },
+          { uid: 0, who: 'سارة برو', amount: 17.5, at: now - 13 * 60000 },
+        ],
+      },
+    }, { upsert: true }),
+    ...SA_FLASH_DROPS.map((d) => superDrops.updateOne({ _id: d._id }, { $setOnInsert: { ...d, endsAt: now + 24 * 3600 * 1000 } }, { upsert: true })),
+  ]);
+}
+
+/** تهيئة حقل superApp على مستند المستخدم إن لم يكن موجودًا (ذرّيًا) */
+async function ensureUserSuper(uid) {
+  const now = Date.now();
+  const def = {
+    mySquadId: null,
+    miner: { level: 1, startedAt: now, ratePerHour: 0.035, capacityHours: 8, totalClaimed: 0 },
+    activeBoosters: {},
+    passivePool: 0,
+    passiveClaimedTotal: 0,
+    passiveFeed: [],
+    pvpHistory: [],
+    pvpStats: { wins: 0, losses: 0, streak: 0, netProfit: 0 },
+    lastPvpAt: 0,
+    pvpDays: {},
+    seasonPass: { xp: 0, vipUnlocked: false, claimedFree: [], claimedVip: [] },
+    lootHistory: [],
+    cashback: { availableUsd: 0, ratePct: 10, totalClaimed: 0 },
+    trustAuto: { score: 94, verified: true, autoPayoutEnabled: false, thresholdUsd: 10, destination: '' },
+    jackpotContribution: 0,
+    jackpotLastAt: 0,
+    jackpotDays: {},
+    claimedDrops: [],
+    bossStepsDone: [],
+  };
+  await users.updateOne({ _id: uid, superApp: { $exists: false } }, { $set: { superApp: def } });
+  return getUser(uid);
+}
+
+/** تجميع كائن SuperState (S) الكامل للمسارات 1–10 */
+async function buildSuperState(uid) {
+  const [u, orders, vaults, squads] = await Promise.all([
+    ensureUserSuper(uid),
+    superOrders.find({ uid }).sort({ at: -1 }).limit(30).toArray(),
+    superVaults.find({ uid, status: { $ne: 'hold' } }).sort({ startedAt: -1 }).limit(30).toArray(),
+    superSquads.find({}).sort({ score: -1 }).limit(30).toArray(),
+  ]);
+  const sa = u.superApp || {};
+  return {
+    orders: orders.map(({ _id, uid: _u, ...o }) => ({ id: _id, ...o })),
+    vaults: vaults.map(({ _id, uid: _u, ...v }) => ({ id: _id, ...v })),
+    mySquadId: sa.mySquadId || null,
+    squads: squads.map(({ _id, ...s }) => ({ id: _id, ...s })),
+    miner: sa.miner || { level: 1, startedAt: Date.now(), ratePerHour: 0.035, capacityHours: 8, totalClaimed: 0 },
+    activeBoosters: sa.activeBoosters || {},
+    passivePool: floor2(sa.passivePool || 0),
+    passiveClaimedTotal: floor2(sa.passiveClaimedTotal || 0),
+    passiveFeed: Array.isArray(sa.passiveFeed) ? sa.passiveFeed.slice(0, 20) : [],
+    pvpHistory: Array.isArray(sa.pvpHistory) ? sa.pvpHistory.slice(0, 20) : [],
+    pvpStats: sa.pvpStats || { wins: 0, losses: 0, streak: 0, netProfit: 0 },
+  };
+}
+
+/** تجميع كائن Extra10State (E) الكامل للمسارات 11–23 */
+async function buildExtra10State(uid) {
+  const [u, campaigns, preds, auc, jp, drops] = await Promise.all([
+    ensureUserSuper(uid),
+    superCampaigns.find({ uid, status: { $ne: 'hold' } }).sort({ at: -1 }).limit(15).toArray(),
+    superPreds.find({ uid, status: { $ne: 'hold' } }).sort({ at: -1 }).limit(15).toArray(),
+    superAuction.findOne({ _id: 'daily' }),
+    superJackpot.findOne({ _id: 'global' }),
+    superDrops.find({}).toArray(),
+  ]);
+  const sa = u.superApp || {};
+  const now = Date.now();
+  const a = auc || { item: 'المزاد اليومي', currentBid: 18.5, topBidderId: 0, topBidderName: 'طارق VIP', bidsCount: 24, endsAt: now + 3600000, bidHistory: [] };
+  const j = jp || { currentTasks: 38420, targetTasks: 50000, prizePoolUsd: 1000 };
+  const dropsEndsAt = drops.length ? Math.max(...drops.map((d) => d.endsAt || 0)) : now + 2 * 3600 * 1000;
+  return {
+    sponsorCampaigns: campaigns.map(({ _id, uid: _u, ...c }) => ({ id: _id, ...c })),
+    seasonPass: sa.seasonPass || { xp: 0, vipUnlocked: false, claimedFree: [], claimedVip: [] },
+    lootHistory: Array.isArray(sa.lootHistory) ? sa.lootHistory.slice(0, 12) : [],
+    predictions: preds.map(({ _id, uid: _u, ...p }) => ({ id: _id, ...p })),
+    auction: {
+      item: a.item,
+      currentBid: floor2(a.currentBid || 0),
+      topBidder: a.topBidderId === uid ? 'أنت (الأعلى الآن)' : (a.topBidderName || '—'),
+      bidsCount: a.bidsCount || 0,
+      myLastBid: a.topBidderId === uid ? floor2(a.currentBid || 0) : 0,
+      endsAt: a.endsAt || now + 3600000,
+      bidHistory: (a.bidHistory || []).slice(0, 8).map(({ who, amount, at }) => ({ who, amount, at })),
+    },
+    jackpot: {
+      currentTasks: j.currentTasks || 0,
+      targetTasks: j.targetTasks || 50000,
+      prizePoolUsd: j.prizePoolUsd || 1000,
+      myContribution: sa.jackpotContribution || 0,
+      joined: (sa.jackpotContribution || 0) > 0,
+      lastBoostAt: sa.jackpotLastAt || 0,
+    },
+    cashback: sa.cashback || { availableUsd: 0, ratePct: 10, totalClaimed: 0 },
+    trustAuto: sa.trustAuto || { score: 94, verified: true, autoPayoutEnabled: false, thresholdUsd: 10, destination: '' },
+    dropsEndsAt,
+    claimedDrops: Array.isArray(sa.claimedDrops) ? sa.claimedDrops : [],
+    bossStepsDone: Array.isArray(sa.bossStepsDone) ? sa.bossStepsDone : [],
+  };
+}
+
+/** استرجاع تلقائي لأي ردّ مزاد معلّق (توافق كامل مع Serverless عند انقطاع الطلب) */
+async function flushPendingAuctionRefunds() {
+  const pending = await superRefunds.find({ status: 'pending' }).limit(5).toArray();
+  for (const ref of pending) {
+    const lock = await superRefunds.updateOne({ _id: ref._id, status: 'pending' }, { $set: { status: 'paying', payingAt: Date.now() } });
+    if (!lock.modifiedCount) continue;
+    try {
+      await credit({ _id: ref.uid }, 'auction_refund', ref.amount, { ref: 'استرجاع مزايدة تم تجاوزها' }, { earn: false });
+      await superRefunds.updateOne({ _id: ref._id }, { $set: { status: 'done', doneAt: Date.now() } });
+    } catch {
+      await superRefunds.updateOne({ _id: ref._id, status: 'paying' }, { $set: { status: 'pending' } }).catch(() => {});
+    }
+  }
+}
+
+/** غلاف منع التكرار (Idempotency) الذرّي عبر MongoDB (superappIdem مع TTL 24 ساعة) */
+async function withIdem(req, handler) {
+  const rawId = req.body?.requestId || req.headers['idempotency-key'] || '';
+  const reqId = String(rawId).trim();
+  if (!reqId) return handler();
+  if (!SA_IDEM_RE.test(reqId)) fail('bad_request', 400);
+  const uid = req.u.id, key = `${uid}:${req.path}:${reqId}`, now = Date.now();
+  const payloadCopy = { ...(req.body || {}) }; delete payloadCopy.requestId;
+  const reqHash = crypto.createHash('sha256').update(JSON.stringify(payloadCopy)).digest('hex');
+
+  try {
+    await superIdem.insertOne({ _id: key, uid, path: req.path, reqHash, status: 'processing', at: now, createdAt: new Date(now) });
+  } catch (e) {
+    if (e.code !== 11000) throw e;
+    const ex = await superIdem.findOne({ _id: key });
+    if (!ex) fail('conflict', 409);
+    if (ex.reqHash !== reqHash) fail('idempotency_mismatch', 409);
+    if (ex.status === 'done') return ex.response;
+    if (ex.status === 'failed') fail(ex.errCode || 'conflict', ex.errStatus || 409);
+    const take = await superIdem.updateOne({ _id: key, status: 'processing', at: { $lt: now - 60000 } }, { $set: { at: now } });
+    if (!take.modifiedCount) fail('request_in_progress', 409);
+  }
+
+  try {
+    const response = await handler();
+    await superIdem.updateOne({ _id: key }, { $set: { status: 'done', response, doneAt: Date.now() } });
+    return response;
+  } catch (e) {
+    if (e instanceof AppError) {
+      await superIdem.updateOne({ _id: key }, { $set: { status: 'failed', errCode: e.code, errStatus: e.status } }).catch(() => {});
+    } else {
+      await superIdem.deleteOne({ _id: key, status: 'processing' }).catch(() => {});
+    }
+    throw e;
+  }
+}
+
+// 0) GET /api/superapp/state — مزامنة شاملة للواجهات عند التحميل
+U.get('/superapp/state', limiter('sastate', 60, 60000, (r) => r.u.id), wrap(async (req) => {
+  await flushPendingAuctionRefunds().catch(() => {});
+  const [state, extra10, bal] = await Promise.all([
+    buildSuperState(req.u.id),
+    buildExtra10State(req.u.id),
+    balanceOf(req.u.id),
+  ]);
+  return { ok: true, balance: bal, state, extra10 };
+}));
+
+// 1) POST /api/superapp/store/redeem — المتجر الرقمي (أسعار الخادم فقط + خصم ذرّي)
+U.post('/superapp/store/redeem', limiter('sastore', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const item = SA_STORE_MAP[String(b.itemId || '')];
+  if (!item) fail('bad_value', 400);
+  const check = saValidateStoreTarget(item.cat, b.target);
+  if (!check.ok) fail('bad_value', 400);
+  const carrier = b.carrier ? saStripCtrl(b.carrier, 40) : '';
+  const targetDisplay = carrier ? `${carrier} · ${check.value}` : check.value;
+  const now = Date.now(), orderId = `MS-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const orderDoc = { _id: orderId, uid, itemId: item.id, name: item.name, price: item.price, target: targetDisplay, carrier, status: 'hold', code: null, at: now };
+
+  await superOrders.insertOne(orderDoc);
+  let nu;
+  try {
+    nu = await credit({ _id: uid, banned: { $ne: true }, balance: { $gte: item.price } }, 'store_redeem', -item.price, { ref: item.name }, { earn: false });
+  } catch (e) {
+    await superOrders.deleteOne({ _id: orderId, status: 'hold' }).catch(() => {});
+    throw e;
+  }
+  if (!nu) {
+    await superOrders.deleteOne({ _id: orderId, status: 'hold' }).catch(() => {});
+    fail('insufficient', 402);
+  }
+  await superOrders.updateOne({ _id: orderId }, { $set: { status: 'processing' } });
+  const order = { id: orderId, itemId: item.id, name: item.name, price: item.price, target: targetDisplay, status: 'processing', code: null, at: now };
+  return { ok: true, order, balance: r2(nu.balance), balanceDelta: -item.price, state: await buildSuperState(uid) };
+})));
+
+// 2) POST /api/superapp/vault/lock — إيداع خزنة العائد الذكي
+U.post('/superapp/vault/lock', limiter('savault', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const plan = SA_VAULT_MAP[String(b.planId || '')];
+  if (!plan) fail('bad_value', 400);
+  const amt = floor2(Number(b.amount));
+  if (!Number.isFinite(amt) || amt <= 0) fail('bad_value', 400);
+  if (amt < plan.min) fail('below_min', 400, { min: plan.min });
+  if (amt > SA_MAX_VAULT) fail('above_max', 400, { max: SA_MAX_VAULT });
+  const now = Date.now(), vaultId = `vlt_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const expectedProfit = floor2(amt * plan.rate);
+  const maturesAt = now + plan.days * DAY;
+  const vDoc = { _id: vaultId, uid, planId: plan.id, label: plan.label, days: plan.days, rate: plan.rate, principal: amt, expectedProfit, startedAt: now, maturesAt, status: 'hold' };
+
+  await superVaults.insertOne(vDoc);
+  let nu;
+  try {
+    nu = await credit({ _id: uid, banned: { $ne: true }, balance: { $gte: amt } }, 'vault_lock', -amt, { ref: plan.label }, { earn: false });
+  } catch (e) {
+    await superVaults.deleteOne({ _id: vaultId, status: 'hold' }).catch(() => {});
+    throw e;
+  }
+  if (!nu) {
+    await superVaults.deleteOne({ _id: vaultId, status: 'hold' }).catch(() => {});
+    fail('insufficient', 402);
+  }
+  await superVaults.updateOne({ _id: vaultId }, { $set: { status: 'active' } });
+  const vault = { id: vaultId, planId: plan.id, label: plan.label, days: plan.days, rate: plan.rate, principal: amt, expectedProfit, startedAt: now, maturesAt, status: 'active' };
+  return { ok: true, vault, balance: r2(nu.balance), balanceDelta: -amt, state: await buildSuperState(uid) };
+})));
+
+// 3) POST /api/superapp/vault/claim — فك خزنة العائد الذكي (حجز ذرّي قبل الصرف)
+U.post('/superapp/vault/claim', limiter('savaultc', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const vaultId = String(b.vaultId || '').trim(), early = b.early === true;
+  if (!ID_RE.test(vaultId)) fail('bad_value', 400);
+  const now = Date.now(), nextStatus = early ? 'early_closed' : 'claimed';
+  const flt = { _id: vaultId, uid, status: 'active', ...(early ? {} : { maturesAt: { $lte: now } }) };
+  const v = await superVaults.findOneAndUpdate(flt, { $set: { status: nextStatus, closedAt: now } }, { returnDocument: 'before' });
+  if (!v) {
+    const ex = await superVaults.findOne({ _id: vaultId, uid });
+    if (ex && ex.status === 'active' && !early && now < ex.maturesAt) fail('vault_not_matured', 409);
+    fail('already_claimed', 409);
+  }
+  const elapsed = Math.max(0, Math.min(1, (now - v.startedAt) / Math.max(1, v.maturesAt - v.startedAt)));
+  const earned = early ? floor2(v.expectedProfit * elapsed * 0.5) : floor2(v.expectedProfit);
+  const payout = floor2(v.principal + earned);
+  let nu;
+  try {
+    nu = await credit({ _id: uid }, 'vault_claim', payout, { ref: `${v.label}${early ? ' (فك مبكر)' : ''}` }, { earn: false });
+    await superVaults.updateOne({ _id: vaultId }, { $set: { paidOut: payout } });
+  } catch (e) {
+    await superVaults.updateOne({ _id: vaultId, status: nextStatus }, { $set: { status: 'active' }, $unset: { closedAt: '', paidOut: '' } }).catch(() => {});
+    throw e;
+  }
+  return { ok: true, payout, balance: r2(nu.balance), balanceDelta: payout, state: await buildSuperState(uid) };
+})));
+
+// 4) POST /api/superapp/squads/join — الانضمام لعشيرة
+U.post('/superapp/squads/join', limiter('sasquad', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, squadId = String(req.body?.squadId || '').trim();
+  if (!ID_RE.test(squadId)) fail('bad_value', 400);
+  const sq = await superSquads.findOne({ _id: squadId });
+  if (!sq) fail('bad_value', 400);
+  const u = await ensureUserSuper(uid);
+  const prevId = u.superApp?.mySquadId || null;
+  if (prevId === squadId) return { ok: true, state: await buildSuperState(uid) };
+  const upd = await users.updateOne({ _id: uid, 'superApp.mySquadId': prevId }, { $set: { 'superApp.mySquadId': squadId } });
+  if (!upd.modifiedCount) fail('conflict', 409);
+  if (prevId) await superSquads.updateOne({ _id: prevId, members: { $gt: 1 } }, { $inc: { members: -1 } }).catch(() => {});
+  await superSquads.updateOne({ _id: squadId }, { $inc: { members: 1, score: 250 } });
+  return { ok: true, state: await buildSuperState(uid) };
+})));
+
+// 5) POST /api/superapp/squads/leave — مغادرة العشيرة الحالية
+U.post('/superapp/squads/leave', limiter('sasquad', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, u = await ensureUserSuper(uid);
+  const prevId = u.superApp?.mySquadId || null;
+  if (!prevId) return { ok: true, state: await buildSuperState(uid) };
+  const upd = await users.updateOne({ _id: uid, 'superApp.mySquadId': prevId }, { $set: { 'superApp.mySquadId': null } });
+  if (upd.modifiedCount) await superSquads.updateOne({ _id: prevId, members: { $gt: 1 } }, { $inc: { members: -1 } }).catch(() => {});
+  return { ok: true, state: await buildSuperState(uid) };
+})));
+
+// 6) POST /api/superapp/squads/create — إنشاء عشيرة جديدة
+U.post('/superapp/squads/create', limiter('sasqcreate', 3, 3600000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const cleanName = saStripCtrl(b.name, 28);
+  if (cleanName.length < 3) fail('bad_value', 400);
+  const rawTag = String(b.tag || 'VIP').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) || 'VIP';
+  const color = /^#[0-9a-fA-F]{6}$/.test(String(b.color || '')) ? String(b.color) : '#f5b942';
+  const channel = String(b.channel || '').trim();
+  if (channel && !saIsSafeHttpsUrl(channel)) fail('bad_url', 400);
+  const u = await ensureUserSuper(uid), prevId = u.superApp?.mySquadId || null;
+  const id = `sq_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const doc = { _id: id, id, name: cleanName, tag: rawTag, league: 'bronze', members: 1, score: 1200, pool: 15, color, channel, ownerId: uid, createdAt: Date.now() };
+  await superSquads.insertOne(doc);
+  await users.updateOne({ _id: uid }, { $set: { 'superApp.mySquadId': id } });
+  if (prevId) await superSquads.updateOne({ _id: prevId, members: { $gt: 1 } }, { $inc: { members: -1 } }).catch(() => {});
+  const { _id, ...squad } = doc;
+  return { ok: true, squad, state: await buildSuperState(uid) };
+})));
+
+// 7) POST /api/superapp/miner/claim — استلام أرباح المُعدّن التلقائي (CAS ذرّي على startedAt + floor2 لمنع ثغرة التقريب)
+U.post('/superapp/miner/claim', limiter('saminer', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, u = await ensureUserSuper(uid), now = Date.now();
+  const m = u.superApp?.miner || { level: 1, startedAt: now, ratePerHour: 0.035, capacityHours: 8, totalClaimed: 0 };
+  const prevStarted = Number(m.startedAt) || now;
+  const rate = Number(m.ratePerHour) || 0.035;
+  const cap = Number(m.capacityHours) || 8;
+  const elapsedH = Math.min(cap, Math.max(0, (now - prevStarted) / 3600000));
+  const accrued = floor2(elapsedH * rate);
+  if (accrued < 0.01) fail('nothing_to_claim', 409);
+  const paidMs = Math.min(now - prevStarted, Math.floor((accrued / rate) * 3600000));
+  const nextStarted = Math.min(now, prevStarted + paidMs);
+  const nextTotal = floor2((m.totalClaimed || 0) + accrued);
+
+  const nu = await credit(
+    { _id: uid, banned: { $ne: true }, 'superApp.miner.startedAt': prevStarted },
+    'miner_claim', accrued, { ref: 'استلام أرباح المُعدّن التلقائي' },
+    { set: { 'superApp.miner.startedAt': nextStarted, 'superApp.miner.totalClaimed': nextTotal } },
+  );
+  if (!nu) fail('conflict', 409);
+  return { ok: true, claimed: accrued, balance: r2(nu.balance), balanceDelta: accrued, state: await buildSuperState(uid) };
+})));
+
+// 8) POST /api/superapp/boosters/buy — شراء ترقية/مضاعف (مع حماية المستوى الأقصى Lv.5 ذرّيًا)
+U.post('/superapp/boosters/buy', limiter('saboost', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, boosterId = String(req.body?.boosterId || '');
+  const item = SA_BOOSTER_MAP[boosterId];
+  if (!item) fail('bad_value', 400);
+  const u = await ensureUserSuper(uid), now = Date.now();
+  let nu;
+  if (boosterId === 'miner_upgrade') {
+    const curLv = Number(u.superApp?.miner?.level) || 1;
+    if (curLv >= 5) fail('max_level', 409);
+    const nextLv = curLv + 1;
+    const nextRate = Math.round(0.035 * Math.pow(1.4, nextLv - 1) * 1000) / 1000;
+    const nextCap = 8 + (nextLv - 1) * 2;
+    nu = await credit(
+      { _id: uid, banned: { $ne: true }, balance: { $gte: item.price }, 'superApp.miner.level': curLv },
+      'booster_buy', -item.price, { ref: item.name },
+      { earn: false, set: { 'superApp.miner.level': nextLv, 'superApp.miner.ratePerHour': nextRate, 'superApp.miner.capacityHours': nextCap } },
+    );
+    if (!nu) {
+      const cur = await getUser(uid);
+      if ((cur?.superApp?.miner?.level || 1) >= 5) fail('max_level', 409);
+      fail('insufficient', 402);
+    }
+  } else {
+    const curExp = Number(u.superApp?.activeBoosters?.[boosterId]) || 0;
+    const nextExp = Math.max(now, curExp) + item.durationDays * DAY;
+    nu = await credit(
+      { _id: uid, banned: { $ne: true }, balance: { $gte: item.price } },
+      'booster_buy', -item.price, { ref: item.name },
+      { earn: false, set: { [`superApp.activeBoosters.${boosterId}`]: nextExp } },
+    );
+    if (!nu) fail('insufficient', 402);
+  }
+  return { ok: true, booster: item, balance: r2(nu.balance), balanceDelta: -item.price, state: await buildSuperState(uid) };
+})));
+
+// 9) POST /api/superapp/network/claim — استلام عمولات الشبكة متعددة المستويات ذرّيًا
+U.post('/superapp/network/claim', limiter('sanet', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, u = await ensureUserSuper(uid);
+  const rawPool = Number(u.superApp?.passivePool) || 0;
+  const claimed = floor2(rawPool);
+  if (claimed < 0.01) fail('nothing_to_claim', 409);
+  const rem = floor2(Math.max(0, rawPool - claimed));
+  const nextTotal = floor2((u.superApp?.passiveClaimedTotal || 0) + claimed);
+  const nu = await credit(
+    { _id: uid, banned: { $ne: true }, 'superApp.passivePool': { $gte: claimed } },
+    'network_claim', claimed, { ref: 'عمولات شبكة المستويات' },
+    { set: { 'superApp.passivePool': rem, 'superApp.passiveClaimedTotal': nextTotal } },
+  );
+  if (!nu) fail('nothing_to_claim', 409);
+  return { ok: true, claimed, balance: r2(nu.balance), balanceDelta: claimed, state: await buildSuperState(uid) };
+})));
+
+// 10) POST /api/superapp/pvp/settle — مبارزات 1 ضد 1 (حسم خادمي بـ crypto.randomInt — لا يُعتمد على نقاط العميل)
+const SA_PVP_OPPONENTS = ['كريم VIP', 'يوسف برو', 'نور الماسي', 'أمين السريع', 'سارة غولد', 'طارق النخبة'];
+U.post('/superapp/pvp/settle', limiter('sapvp', 20, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {}, now = Date.now(), day = dayKey(now);
+  const stake = floor2(Number(b.stake));
+  if (!Number.isFinite(stake) || stake < SA_PVP_MIN) fail('below_min', 400, { min: SA_PVP_MIN });
+  if (stake > SA_PVP_MAX) fail('above_max', 400, { max: SA_PVP_MAX });
+  const u = await ensureUserSuper(uid);
+
+  // حسم النتيجة على الخادم فقط: احتمال فوز 47% × مضاعف 1.90 = 89.3% RTP
+  const won = crypto.randomInt(0, 1000) < 470;
+  const payout = won ? floor2(stake * 1.9) : 0;
+  const net = won ? floor2(payout - stake) : -stake;
+  const pScore = Number.isFinite(Number(b.playerScore)) ? Math.max(10, Math.min(300, Math.round(Number(b.playerScore) * 10) / 10)) : 240;
+  const oppScore = won ? Math.max(10, Math.round((pScore - (4 + crypto.randomInt(1, 25))) * 10) / 10) : Math.min(300, Math.round((pScore + (3 + crypto.randomInt(1, 20))) * 10) / 10);
+  const opponentName = SA_PVP_OPPONENTS[crypto.randomInt(0, SA_PVP_OPPONENTS.length)];
+  const record = { id: `pvp_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`, stake, payout, net, won, playerScore: pScore, opponentScore: oppScore, opponentName, at: now };
+
+  const prev = u.superApp?.pvpStats || { wins: 0, losses: 0, streak: 0, netProfit: 0 };
+  const nextStats = {
+    wins: prev.wins + (won ? 1 : 0),
+    losses: prev.losses + (won ? 0 : 1),
+    streak: won ? prev.streak + 1 : 0,
+    netProfit: floor2(prev.netProfit + net),
+  };
+  const dp = `superApp.pvpDays.${day}`;
+  const nu = await mutate(
+    {
+      _id: uid, banned: { $ne: true }, balance: { $gte: stake },
+      'superApp.lastPvpAt': { $not: { $gt: now - 5000 } },
+      [dp]: { $not: { $gte: SA_PVP_DAILY_CAP } },
+    },
+    {
+      amount: net, earn: false,
+      tx: { type: won ? 'pvp_win' : 'pvp_loss', amount: net, at: now, ref: `مبارزة PvP ضد ${opponentName}` },
+      set: { 'superApp.lastPvpAt': now, 'superApp.pvpStats': nextStats },
+      inc: { [dp]: 1 },
+      expr: { 'superApp.pvpHistory': { $slice: [{ $concatArrays: [[lit(record)], { $ifNull: ['$superApp.pvpHistory', []] }] }, 20] } },
+    },
+  );
+  if (!nu) {
+    const cur = await getUser(uid);
+    if (!cur || cur.balance < stake) fail('insufficient', 402);
+    if ((cur.superApp?.pvpDays?.[day] || 0) >= SA_PVP_DAILY_CAP) fail('rate_limited', 429);
+    fail('rate_limited', 429, { wait: 5 });
+  }
+  return { ok: true, record, balance: r2(nu.balance), balanceDelta: net, state: await buildSuperState(uid) };
+})));
+
+// 11) POST /api/superapp/sponsors/create — بوابة المعلنين الذاتية (حساب التكلفة خادميًا + رابط https آمن فقط)
+U.post('/superapp/sponsors/create', limiter('sasponsor', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const title = saStripCtrl(b.title, 60);
+  if (title.length < 4) fail('bad_value', 400);
+  if (!saIsSafeHttpsUrl(b.url)) fail('bad_url', 400);
+  const count = Math.round(Number(b.targetCount));
+  if (!Number.isFinite(count) || count < 100 || count > 5000) fail('bad_value', 400);
+  const budgetUsd = floor2(count * 0.025);
+  const now = Date.now(), campId = `cmp_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const doc = { _id: campId, uid, title, url: String(b.url).trim(), targetCount: count, completed: 0, budgetUsd, status: 'hold', at: now };
+
+  await superCampaigns.insertOne(doc);
+  let nu;
+  try {
+    nu = await credit({ _id: uid, banned: { $ne: true }, balance: { $gte: budgetUsd } }, 'sponsor_create', -budgetUsd, { ref: title }, { earn: false });
+  } catch (e) {
+    await superCampaigns.deleteOne({ _id: campId, status: 'hold' }).catch(() => {});
+    throw e;
+  }
+  if (!nu) {
+    await superCampaigns.deleteOne({ _id: campId, status: 'hold' }).catch(() => {});
+    fail('insufficient', 402);
+  }
+  await superCampaigns.updateOne({ _id: campId }, { $set: { status: 'active' } });
+  const campaign = { id: campId, title, url: doc.url, targetCount: count, completed: 0, budgetUsd, status: 'active', at: now };
+  return { ok: true, campaign, balance: r2(nu.balance), balanceDelta: -budgetUsd, state: await buildExtra10State(uid) };
+})));
+
+// 12) POST /api/superapp/season/claim — استلام جائزة مستوى في تذكرة الموسم
+U.post('/superapp/season/claim', limiter('saseason', 20, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const level = Number(b.level), track = b.track === 'vip' ? 'vip' : (b.track === 'free' ? 'free' : '');
+  if (!Number.isInteger(level) || level < 1 || level > 30 || !track) fail('bad_value', 400);
+  await ensureUserSuper(uid);
+  const row = SA_SEASON_MAP[level];
+  const cash = track === 'vip' ? row.vipCash : row.freeCash;
+  const key = track === 'vip' ? 'claimedVip' : 'claimedFree';
+  const flt = {
+    _id: uid, banned: { $ne: true },
+    'superApp.seasonPass.xp': { $gte: level * 100 },
+    [`superApp.seasonPass.${key}`]: { $ne: level },
+    ...(track === 'vip' ? { 'superApp.seasonPass.vipUnlocked': true } : {}),
+  };
+  const nu = await mutate(flt, {
+    amount: cash,
+    tx: cash > 0 ? { type: 'season_reward', amount: cash, at: Date.now(), ref: `تذكرة الموسم Lv.${level}` } : undefined,
+    expr: { [`superApp.seasonPass.${key}`]: { $concatArrays: [{ $ifNull: [`$superApp.seasonPass.${key}`, []] }, [level]] } },
+  });
+  if (!nu) {
+    const cur = await getUser(uid);
+    const sp = cur?.superApp?.seasonPass || {};
+    if (track === 'vip' && !sp.vipUnlocked) fail('forbidden', 403);
+    if ((sp.xp || 0) < level * 100) fail('level_locked', 409);
+    fail('already_claimed', 409);
+  }
+  return { ok: true, cash, balance: r2(nu.balance), balanceDelta: cash, state: await buildExtra10State(uid) };
+})));
+
+// 13) POST /api/superapp/season/claim-all — استلام كل الجوائز المفتوحة دفعة واحدة (CAS ذرّي)
+U.post('/superapp/season/claim-all', limiter('saseason', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, u = await ensureUserSuper(uid);
+  const sp = u.superApp?.seasonPass || { xp: 0, vipUnlocked: false, claimedFree: [], claimedVip: [] };
+  const currentLv = Math.min(30, Math.floor((sp.xp || 0) / 100));
+  const newFree = [], newVip = [];
+  let totalCash = 0;
+  for (const row of SA_SEASON_LEVELS) {
+    if (row.level > currentLv) break;
+    if (!(sp.claimedFree || []).includes(row.level)) { newFree.push(row.level); totalCash += row.freeCash; }
+    if (sp.vipUnlocked && !(sp.claimedVip || []).includes(row.level)) { newVip.push(row.level); totalCash += row.vipCash; }
+  }
+  const count = newFree.length + newVip.length;
+  if (!count) fail('nothing_to_claim', 409);
+  totalCash = floor2(totalCash);
+  const flt = {
+    _id: uid, banned: { $ne: true },
+    ...(newFree.length ? { 'superApp.seasonPass.claimedFree': { $nin: newFree } } : {}),
+    ...(newVip.length ? { 'superApp.seasonPass.vipUnlocked': true, 'superApp.seasonPass.claimedVip': { $nin: newVip } } : {}),
+  };
+  const expr = {};
+  if (newFree.length) expr['superApp.seasonPass.claimedFree'] = { $concatArrays: [{ $ifNull: ['$superApp.seasonPass.claimedFree', []] }, lit(newFree)] };
+  if (newVip.length) expr['superApp.seasonPass.claimedVip'] = { $concatArrays: [{ $ifNull: ['$superApp.seasonPass.claimedVip', []] }, lit(newVip)] };
+  const nu = await mutate(flt, {
+    amount: totalCash,
+    tx: totalCash > 0 ? { type: 'season_reward', amount: totalCash, at: Date.now(), ref: `استلام ${count} جائزة موسمية` } : undefined,
+    expr,
+  });
+  if (!nu) fail('conflict', 409);
+  return { ok: true, count, totalCash, balance: r2(nu.balance), balanceDelta: totalCash, state: await buildExtra10State(uid) };
+})));
+
+// 14) POST /api/superapp/season/unlock-vip — فتح مسار VIP للموسم
+U.post('/superapp/season/unlock-vip', limiter('saseason', 10, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id;
+  await ensureUserSuper(uid);
+  const nu = await credit(
+    { _id: uid, banned: { $ne: true }, balance: { $gte: SA_VIP_SEASON_COST }, 'superApp.seasonPass.vipUnlocked': { $ne: true } },
+    'season_vip', -SA_VIP_SEASON_COST, { ref: 'تفعيل تذكرة الموسم VIP' },
+    { earn: false, set: { 'superApp.seasonPass.vipUnlocked': true } },
+  );
+  if (!nu) {
+    const cur = await getUser(uid);
+    if (cur?.superApp?.seasonPass?.vipUnlocked) fail('already_unlocked', 409);
+    fail('insufficient', 402);
+  }
+  return { ok: true, balance: r2(nu.balance), balanceDelta: -SA_VIP_SEASON_COST, state: await buildExtra10State(uid) };
+})));
+
+// 15) POST /api/superapp/predictions/bet — وضع توقع حي
+U.post('/superapp/predictions/bet', limiter('sapred', 20, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, b = req.body || {};
+  const item = SA_PRED_MAP[String(b.predId || '')];
+  const side = b.side === 'up' || b.side === 'down' ? b.side : '';
+  const stake = floor2(Number(b.stake));
+  if (!item || !side || !Number.isFinite(stake)) fail('bad_value', 400);
+  if (stake < SA_PRED_MIN) fail('below_min', 400, { min: SA_PRED_MIN });
+  if (stake > SA_PRED_MAX) fail('above_max', 400, { max: SA_PRED_MAX });
+  const now = Date.now(), betId = `pr_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const potential = floor2(stake * item.mult);
+  const doc = { _id: betId, uid, predId: item.id, title: item.title, side, stake, entryPrice: item.basePrice, potential, status: 'hold', at: now };
+
+  await superPreds.insertOne(doc);
+  let nu;
+  try {
+    nu = await credit({ _id: uid, banned: { $ne: true }, balance: { $gte: stake } }, 'pred_bet', -stake, { ref: item.title }, { earn: false });
+  } catch (e) {
+    await superPreds.deleteOne({ _id: betId, status: 'hold' }).catch(() => {});
+    throw e;
+  }
+  if (!nu) {
+    await superPreds.deleteOne({ _id: betId, status: 'hold' }).catch(() => {});
+    fail('insufficient', 402);
+  }
+  await superPreds.updateOne({ _id: betId }, { $set: { status: 'open' } });
+  const bet = { id: betId, predId: item.id, title: item.title, side, stake, entryPrice: item.basePrice, potential, status: 'open', at: now };
+  return { ok: true, bet, balance: r2(nu.balance), balanceDelta: -stake, state: await buildExtra10State(uid) };
+})));
+
+// 16) POST /api/superapp/predictions/resolve — حسم التوقع الحي (ذرّي + crypto.randomInt خادمي)
+U.post('/superapp/predictions/resolve', limiter('sapred', 20, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, betId = String(req.body?.betId || '').trim(), now = Date.now();
+  if (!ID_RE.test(betId)) fail('bad_value', 400);
+  const bet = await superPreds.findOneAndUpdate(
+    { _id: betId, uid, status: 'open' },
+    { $set: { status: 'settling', settlingAt: now } },
+    { returnDocument: 'after' },
+  );
+  if (!bet) fail('already_claimed', 409);
+  const item = SA_PRED_MAP[bet.predId] || { winBps: 4500 };
+  const won = crypto.randomInt(0, 10000) < item.winBps;
+  const payout = won ? floor2(bet.potential) : 0;
+  let bal;
+  try {
+    await superPreds.updateOne({ _id: betId }, { $set: { status: won ? 'won' : 'lost', payout, settledAt: now } });
+    if (won && payout > 0) {
+      const nu = await credit({ _id: uid }, 'pred_win', payout, { ref: bet.title }, { earn: false });
+      bal = r2(nu.balance);
+    } else {
+      bal = await balanceOf(uid);
+    }
+  } catch (e) {
+    await superPreds.updateOne({ _id: betId }, { $set: { status: 'open' }, $unset: { payout: '', settledAt: '', settlingAt: '' } }).catch(() => {});
+    throw e;
+  }
+  return { ok: true, won, payout, balance: bal, balanceDelta: payout, state: await buildExtra10State(uid) };
+})));
+
+// 17) POST /api/superapp/jackpot/contribute — المساهمة في صندوق الجائزة العالمية (تبريد 5ث + حد يومي في MongoDB)
+U.post('/superapp/jackpot/contribute', limiter('sajackpot', 12, 60000, (r) => r.u.id), wrap(async (req) => {
+  const uid = req.u.id, now = Date.now(), day = dayKey(now);
+  await ensureUserSuper(uid);
+  const dp = `superApp.jackpotDays.${day}`;
+  const uUpd = await users.updateOne(
+    { _id: uid, banned: { $ne: true }, 'superApp.jackpotLastAt': { $not: { $gt: now - 5000 } }, [dp]: { $not: { $gte: SA_JACKPOT_DAILY_CAP } } },
+    { $set: { 'superApp.jackpotLastAt': now }, $inc: { 'superApp.jackpotContribution': 1, [dp]: 1 } },
+  );
+  if (!uUpd.modifiedCount) {
+    const cur = await getUser(uid);
+    if ((cur?.superApp?.jackpotDays?.[day] || 0) >= SA_JACKPOT_DAILY_CAP) fail('jackpot_daily_limit', 409);
+    const wait = Math.max(1, Math.ceil(((cur?.superApp?.jackpotLastAt || 0) + 5000 - now) / 1000));
+    fail('jackpot_cooldown', 429, { wait });
+  }
+  const jUpd = await superJackpot.updateOne({ _id: 'global', $expr: { $lt: ['$currentTasks', '$targetTasks'] } }, { $inc: { currentTasks: 1 }, $set: { updatedAt: now } });
+  if (!jUpd.modifiedCount) {
+    await users.updateOne({ _id: uid }, { $inc: { 'superApp.jackpotContribution': -1, [dp]: -1 } }).catch(() => {});
+    fail('jackpot_full', 409);
+  }
+  return { ok: true, state: await buildExtra10State(uid) };
+}));
+
+// 18) POST /api/superapp/auction/bid — المزاد اليومي (CAS ذرّي + استرجاع فوري ومضمون للمزايد السابق)
+U.post('/superapp/auction/bid', limiter('saauc', 20, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  await flushPendingAuctionRefunds().catch(() => {});
+  const uid = req.u.id, now = Date.now(), bid = floor2(Number(req.body?.amount));
+  if (!Number.isFinite(bid) || bid <= 0) fail('bad_value', 400);
+  const a = await superAuction.findOne({ _id: 'daily' });
+  if (!a || a.status !== 'active' || now >= a.endsAt) fail('auction_ended', 409);
+  if (bid < floor2((a.currentBid || 0) + SA_AUCTION_MIN_INC)) fail('bid_too_low', 409);
+
+  const isSame = a.topBidderId === uid;
+  const charge = isSame ? floor2(bid - a.currentBid) : bid;
+  if (charge <= 0) fail('bid_too_low', 409);
+
+  const nu = await credit({ _id: uid, banned: { $ne: true }, balance: { $gte: charge } }, 'auction_bid', -charge, { ref: a.item }, { earn: false });
+  if (!nu) fail('insufficient', 402);
+
+  const bidderLabel = maskName(req.u);
+  const prev = await superAuction.findOneAndUpdate(
+    { _id: 'daily', status: 'active', endsAt: { $gt: now }, currentBid: a.currentBid, topBidderId: a.topBidderId },
+    {
+      $set: { currentBid: bid, topBidderId: uid, topBidderName: bidderLabel, lastBidAt: now },
+      $inc: { bidsCount: 1 },
+      $push: { bidHistory: { $each: [{ uid, who: bidderLabel, amount: bid, at: now }], $position: 0, $slice: 8 } },
+    },
+    { returnDocument: 'before' },
+  );
+  if (!prev) {
+    // سبقنا مزايد آخر في نفس اللحظة: استرجاع فوري للمبلغ المخصوم
+    await credit({ _id: uid }, 'auction_refund', charge, { ref: 'تراجع تلقائي عن مزايدة' }, { earn: false }).catch(() => {});
+    fail('bid_too_low', 409);
+  }
+  if (prev.topBidderId && prev.topBidderId !== uid && prev.currentBid > 0) {
+    const refId = `auc:daily:${prev.bidsCount}:${prev.topBidderId}`;
+    try {
+      await superRefunds.insertOne({ _id: refId, uid: prev.topBidderId, amount: floor2(prev.currentBid), status: 'pending', at: now });
+    } catch (e) { if (e.code !== 11000) throw e; }
+    await flushPendingAuctionRefunds().catch(() => {});
+  }
+  return { ok: true, balance: r2(nu.balance), balanceDelta: -charge, state: await buildExtra10State(uid) };
+})));
+
+// 19) POST /api/superapp/cashback/claim — استلام الكاش باك ذرّيًا
+U.post('/superapp/cashback/claim', limiter('sacashback', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, u = await ensureUserSuper(uid);
+  const avail = Number(u.superApp?.cashback?.availableUsd) || 0;
+  const claimed = floor2(avail);
+  if (claimed < 0.01) fail('nothing_to_claim', 409);
+  const rem = floor2(Math.max(0, avail - claimed));
+  const nextTotal = floor2((u.superApp?.cashback?.totalClaimed || 0) + claimed);
+  const nu = await credit(
+    { _id: uid, banned: { $ne: true }, 'superApp.cashback.availableUsd': { $gte: claimed } },
+    'cashback_claim', claimed, { ref: 'استرداد الكاش باك الأسبوعي' },
+    { set: { 'superApp.cashback.availableUsd': rem, 'superApp.cashback.totalClaimed': nextTotal } },
+  );
+  if (!nu) fail('nothing_to_claim', 409);
+  return { ok: true, claimed, balance: r2(nu.balance), balanceDelta: claimed, state: await buildExtra10State(uid) };
+})));
+
+// 20) POST /api/superapp/lootbox/open — فتح صندوق الحظ (سحب خادمي بـ crypto.randomInt وأوزان متوازنة)
+U.post('/superapp/lootbox/open', limiter('saloot', 20, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, box = SA_BOX_MAP[String(req.body?.boxId || '')];
+  if (!box) fail('bad_value', 400);
+  await ensureUserSuper(uid);
+  const now = Date.now(), won = saRollWeighted(box.rewards);
+  const rec = { id: `lb_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`, boxName: box.name, prize: won.label, rarity: won.rarity, cash: won.cash || 0, xp: won.xp || 0, at: now };
+  const delta = floor2((won.cash || 0) - box.cost);
+
+  const nu = await mutate(
+    { _id: uid, banned: { $ne: true }, balance: { $gte: box.cost } },
+    {
+      amount: delta, earn: false,
+      tx: { type: 'lootbox', amount: delta, at: now, ref: `${box.name}: ${won.label}` },
+      inc: won.xp ? { 'superApp.seasonPass.xp': won.xp } : undefined,
+      expr: { 'superApp.lootHistory': { $slice: [{ $concatArrays: [[lit(rec)], { $ifNull: ['$superApp.lootHistory', []] }] }, 12] } },
+    },
+  );
+  if (!nu) fail('insufficient', 402);
+  return { ok: true, record: rec, balance: r2(nu.balance), balanceDelta: delta, state: await buildExtra10State(uid) };
+})));
+
+// 21) POST /api/superapp/autopayout/save — حفظ إعدادات السحب التلقائي (TRC20 / RIB / IBAN)
+U.post('/superapp/autopayout/save', limiter('saauto', 10, 60000, (r) => r.u.id), wrap(async (req) => {
+  const uid = req.u.id, b = req.body || {};
+  const enabled = b.enabled === true;
+  const dest = saStripCtrl(b.destination, 64);
+  if ((enabled || dest) && !saIsValidAutoPayoutDest(dest)) fail('bad_address', 400);
+  const threshold = floor2(Number(b.thresholdUsd || 10));
+  if (!Number.isFinite(threshold) || threshold < 5 || threshold > 1000) fail('bad_value', 400);
+  await ensureUserSuper(uid);
+  await users.updateOne(
+    { _id: uid },
+    { $set: { 'superApp.trustAuto.autoPayoutEnabled': enabled, 'superApp.trustAuto.thresholdUsd': threshold, 'superApp.trustAuto.destination': dest } },
+  );
+  return { ok: true, state: await buildExtra10State(uid) };
+}));
+
+// 22) POST /api/superapp/drops/claim — استلام عرض خاطف (خصم مقعد ذرّي + منع التكرار)
+U.post('/superapp/drops/claim', limiter('sadrops', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, dropId = String(req.body?.dropId || '').trim(), now = Date.now();
+  if (!SA_DROP_IDS.has(dropId)) fail('bad_value', 400);
+  await ensureUserSuper(uid);
+  const seat = await superDrops.updateOne({ _id: dropId, endsAt: { $gt: now }, seatsLeft: { $gt: 0 } }, { $inc: { seatsLeft: -1 } });
+  if (!seat.modifiedCount) {
+    const d = await superDrops.findOne({ _id: dropId });
+    if (d && now >= d.endsAt) fail('drop_expired', 409);
+    fail('drop_sold_out', 409);
+  }
+  const uUpd = await users.updateOne(
+    { _id: uid, banned: { $ne: true }, 'superApp.claimedDrops': { $ne: dropId } },
+    { $push: { 'superApp.claimedDrops': dropId } },
+  );
+  if (!uUpd.modifiedCount) {
+    await superDrops.updateOne({ _id: dropId }, { $inc: { seatsLeft: 1 } }).catch(() => {});
+    fail('already_claimed', 409);
+  }
+  return { ok: true, state: await buildExtra10State(uid) };
+})));
+
+// 23) POST /api/superapp/bossraid/step — خطوات تحدي الزعيم المتسلسلة (br5 يتطلب br1..br4 ذرّيًا)
+U.post('/superapp/bossraid/step', limiter('saboss', 15, 60000, (r) => r.u.id), wrap((req) => withIdem(req, async () => {
+  const uid = req.u.id, stepId = String(req.body?.stepId || '').trim();
+  const step = SA_BOSS_MAP[stepId];
+  if (!step) fail('bad_value', 400);
+  await ensureUserSuper(uid);
+  const stepFilter = step.finalChest
+    ? { $all: ['br1', 'br2', 'br3', 'br4'], $ne: 'br5' }
+    : { $ne: stepId };
+  const nu = await credit(
+    { _id: uid, banned: { $ne: true }, 'superApp.bossStepsDone': stepFilter },
+    'bossraid_step', step.cash, { ref: `تحدي الزعيم (${stepId})` },
+    { expr: { 'superApp.bossStepsDone': { $concatArrays: [{ $ifNull: ['$superApp.bossStepsDone', []] }, [stepId]] } } },
+  );
+  if (!nu) {
+    const cur = await getUser(uid);
+    const done = cur?.superApp?.bossStepsDone || [];
+    if (done.includes(stepId)) fail('already_claimed', 409);
+    fail('prereq_missing', 409);
+  }
+  return { ok: true, cash: step.cash, balance: r2(nu.balance), balanceDelta: step.cash, state: await buildExtra10State(uid) };
+})));
+
 /* ═══════════════ الإدارة: POST /api/admin/:action ═══════════════ */
 const signAdmin = (exp) => `${exp}.${crypto.createHmac('sha256', ADMIN_SECRET).update(String(exp)).digest('hex')}`;
 const checkAdmin = (tok) => { const [exp, sig] = String(tok || '').split('.'); return !!exp && !!sig && Number(exp) > Date.now() && safeEq(signAdmin(exp), `${exp}.${sig}`); };
@@ -1588,12 +2564,103 @@ const ADMIN = {
     await credit({ _id: x.id }, 'referral', rw, { ref: 'صديق تجريبي' }, { expr: { referralEarnings: rnd('$referralEarnings', r2(rw)) } });
     return { ok: true };
   },
+  /* ── إدارة السوبر آب: إحصاءات + طلبات المتجر الرقمي + حملات المعلنين ── */
+  superappStats: async () => {
+    const [ordAgg, vltAgg, cmpAgg, squadsCount, jp, auc] = await Promise.all([
+      superOrders.aggregate([{ $group: { _id: '$status', n: { $sum: 1 }, amount: { $sum: '$price' } } }]).toArray(),
+      superVaults.aggregate([{ $match: { status: 'active' } }, { $group: { _id: null, n: { $sum: 1 }, principal: { $sum: '$principal' }, profit: { $sum: '$expectedProfit' } } }]).toArray(),
+      superCampaigns.aggregate([{ $match: { status: 'active' } }, { $group: { _id: null, n: { $sum: 1 }, budget: { $sum: '$budgetUsd' } } }]).toArray(),
+      superSquads.countDocuments(),
+      superJackpot.findOne({ _id: 'global' }),
+      superAuction.findOne({ _id: 'daily' }),
+    ]);
+    const byOrd = (s) => ordAgg.find((x) => x._id === s) || { n: 0, amount: 0 };
+    return {
+      stats: {
+        ordersProcessing: byOrd('processing').n,
+        ordersCompleted: byOrd('completed').n,
+        ordersVolume: r2(byOrd('processing').amount + byOrd('completed').amount),
+        activeVaults: vltAgg[0]?.n || 0,
+        activeVaultsPrincipal: r2(vltAgg[0]?.principal || 0),
+        activeCampaigns: cmpAgg[0]?.n || 0,
+        activeCampaignsBudget: r2(cmpAgg[0]?.budget || 0),
+        squadsCount,
+        jackpot: jp ? { currentTasks: jp.currentTasks, targetTasks: jp.targetTasks, prizePoolUsd: jp.prizePoolUsd } : null,
+        auction: auc ? { currentBid: auc.currentBid, bidsCount: auc.bidsCount, endsAt: auc.endsAt } : null,
+      },
+    };
+  },
+  superappOrders: async (b) => {
+    const st = String(b.status || 'all');
+    if (!['all', 'processing', 'completed', 'rejected'].includes(st)) fail('bad_value', 400);
+    const limit = Math.min(500, Math.max(1, Number(b.limit) || 200));
+    const flt = st === 'all' ? { status: { $ne: 'hold' } } : { status: st };
+    const rows = await superOrders.find(flt).sort({ at: -1 }).limit(limit).toArray();
+    return { orders: rows.map(({ _id, ...o }) => ({ id: _id, ...o })) };
+  },
+  superappOrder: async (b) => {
+    const id = String(b.id || '').trim();
+    const status = b.status === 'completed' ? 'completed' : (b.status === 'rejected' ? 'rejected' : '');
+    if (!ID_RE.test(id) || !status) fail('bad_value', 400);
+    const note = saStripCtrl(b.note, 200), codeStr = saStripCtrl(b.code, 120);
+    const ord = await superOrders.findOneAndUpdate(
+      { _id: id, status: 'processing' },
+      { $set: { status, note, ...(status === 'completed' && codeStr ? { code: codeStr } : {}), handledAt: Date.now() } },
+      { returnDocument: 'before' },
+    );
+    if (!ord) fail('done', 409);
+    if (status === 'rejected') {
+      try {
+        await credit({ _id: ord.uid }, 'super_refund', ord.price, { ref: `إرجاع طلب متجر ${ord._id}` }, { earn: false });
+      } catch (e) {
+        await superOrders.updateOne({ _id: id, status: 'rejected' }, { $set: { status: 'processing' }, $unset: { handledAt: '' } }).catch(() => {});
+        throw e;
+      }
+    }
+    return { ok: true };
+  },
+  superappCampaigns: async (b) => {
+    if (b.id && b.action) {
+      const id = String(b.id).trim(), act = String(b.action);
+      if (!ID_RE.test(id) || !['pause', 'resume', 'reject'].includes(act)) fail('bad_value', 400);
+      if (act === 'reject') {
+        const cmp = await superCampaigns.findOneAndUpdate(
+          { _id: id, status: { $in: ['active', 'paused'] } },
+          { $set: { status: 'rejected', handledAt: Date.now() } },
+          { returnDocument: 'before' },
+        );
+        if (!cmp) fail('done', 409);
+        const remRatio = Math.max(0, 1 - (cmp.completed || 0) / Math.max(1, cmp.targetCount || 1));
+        const refund = floor2((cmp.budgetUsd || 0) * remRatio);
+        if (refund > 0) {
+          try {
+            await credit({ _id: cmp.uid }, 'super_refund', refund, { ref: `إرجاع حملة مرفوضة ${cmp._id}` }, { earn: false });
+          } catch (e) {
+            await superCampaigns.updateOne({ _id: id, status: 'rejected' }, { $set: { status: cmp.status }, $unset: { handledAt: '' } }).catch(() => {});
+            throw e;
+          }
+        }
+        return { ok: true, refund };
+      }
+      const nextSt = act === 'pause' ? 'paused' : 'active';
+      const r = await superCampaigns.updateOne({ _id: id, status: { $in: ['active', 'paused'] } }, { $set: { status: nextSt } });
+      if (!r.matchedCount) fail('done', 409);
+      return { ok: true };
+    }
+    const st = String(b.status || 'all');
+    if (!['all', 'active', 'paused', 'completed', 'rejected'].includes(st)) fail('bad_value', 400);
+    const limit = Math.min(500, Math.max(1, Number(b.limit) || 200));
+    const flt = st === 'all' ? { status: { $ne: 'hold' } } : { status: st };
+    const rows = await superCampaigns.find(flt).sort({ at: -1 }).limit(limit).toArray();
+    return { campaigns: rows.map(({ _id, ...c }) => ({ id: _id, ...c })) };
+  },
   // إعادة ضبط كل البيانات (تجريبي — معطّل افتراضيًا لأنه يمسح قاعدة البيانات بالكامل)
   reset: async () => {
     if (!DEMO_TOOLS) fail('not_found', 404);
-    await Promise.all([users, tasksC, promos, settingsC, metaC, crashC, crashBets, supportC, cpaC, adImps].map((c) => c.deleteMany({})));
+    await Promise.all([users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, cpaC, adImps, superOrders, superVaults, superSquads, superCampaigns, superAuction, superJackpot, superDrops, superPreds, superIdem, superRefunds].map((c) => c.deleteMany({})));
     cfgCache = { at: 0, v: null };
     await seedTasks();
+    await seedSuperApp();
     return { ok: true };
   },
 };
@@ -1615,7 +2682,7 @@ app.post('/api/admin/:action', limiter('admin', 60, 60000), (req, res, next) => 
 app.use('/api', U);
 
 /* ───────────── 404 + معالج الأخطاء (HTTP مناسب + {code,message}) ───────────── */
-const MSG = { cpa_pending: 'لم يصل تأكيد إتمام العرض بعد', not_joined: 'لم يتم التحقق من تنفيذ المهمة', ads_pending: 'لم تكتمل مدة الإعلان بعد', ads_wait: 'انتظر قبل الإعلان التالي', not_telegram: 'افتح التطبيق من داخل تيليجرام', bad_session: 'جلسة غير صالحة', expired: 'انتهت الجلسة', banned: 'الحساب محظور', not_found: 'غير موجود', contest_not_met: 'لم تكتمل شروط المسابقة بعد', rate_limited: 'طلبات كثيرة، حاول لاحقًا' };
+const MSG = { cpa_pending: 'لم يصل تأكيد إتمام العرض بعد', not_joined: 'لم يتم التحقق من تنفيذ المهمة', ads_pending: 'لم تكتمل مدة الإعلان بعد', ads_wait: 'انتظر قبل الإعلان التالي', not_telegram: 'افتح التطبيق من داخل تيليجرام', bad_session: 'جلسة غير صالحة', expired: 'انتهت الجلسة', banned: 'الحساب محظور', not_found: 'غير موجود', contest_not_met: 'لم تكتمل شروط المسابقة بعد', rate_limited: 'طلبات كثيرة، حاول لاحقًا', bad_value: 'قيمة غير صالحة', bad_request: 'الطلب غير صالح', bad_url: 'يجب استخدام رابط https:// صالح وآمن', bad_address: 'عنوان الدفع أو رقم الحساب غير صالح', below_min: 'المبلغ أقل من الحد الأدنى المطلوب', above_max: 'المبلغ يتجاوز الحد الأقصى المسموح', insufficient: 'رصيدك غير كافٍ لإتمام العملية', forbidden: 'غير مسموح بهذه العملية', duplicate_request: 'تم تنفيذ هذه العملية مسبقاً', already_claimed: 'تم استلام هذه الجائزة مسبقاً', done: 'تمت معالجة هذا الطلب مسبقاً', level_locked: 'لم تصل إلى هذا المستوى بعد', prereq_missing: 'أكمل الخطوات المطلوبة أولاً', drop_expired: 'انتهى وقت هذا العرض الخاطف', drop_sold_out: 'نفدت المقاعد المتاحة لهذا العرض', max_level: 'وصلت إلى أقصى مستوى متاح', bid_too_low: 'يجب أن تكون مزايدتك أعلى من السعر الحالي', auction_ended: 'انتهى المزاد الحالي', nothing_to_claim: 'لا توجد أرباح متاحة للاستلام حالياً', jackpot_full: 'اكتمل صندوق الجائزة العالمية', jackpot_daily_limit: 'وصلت إلى الحد اليومي للمساهمات', jackpot_cooldown: 'انتظر 5 ثوانٍ قبل المساهمة التالية', vault_not_matured: 'لم يحن موعد استحقاق هذه الخزنة بعد', already_unlocked: 'تم تفعيل هذا المسار مسبقاً', conflict: 'تعارض في الطلب، يرجى إعادة المحاولة', request_in_progress: 'الطلب قيد المعالجة حالياً', idempotency_mismatch: 'معرّف الطلب مستخدم لعملية مختلفة' };
 app.use((req, res) => res.status(404).json({ success: false, code: 'not_found', message: 'المسار غير موجود' }));
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   if (err instanceof AppError) return res.status(err.status).json({ success: false, code: err.code, message: MSG[err.code] || err.code, ...err.extra });
