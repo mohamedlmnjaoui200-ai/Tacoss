@@ -1801,6 +1801,28 @@ U.get('/ai/history', wrap(async (req) => {
 }));
 
 // POST /api/ai/help {message, history?, audio?} — مساعد ذكي للمستخدمين (نص + صوت بدون تخزين صوتي في قاعدة البيانات)
+async function transcribeVoiceForLog(mimeType, data) {
+  try {
+    const r = await callGemini({
+      system: 'أنت أداة تفريغ صوتي دقيقة. اكتب فقط الكلام الذي قاله المتحدث في التسجيل الصوتي حرفيًا بنفس لغته أو لهجته، في سطر واحد مختصر، بدون أي مقدمات أو تعليقات أو رموز.',
+      contents: [{
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType, data } },
+          { text: 'فرّغ هذا التسجيل الصوتي إلى نص فقط.' },
+        ],
+      }],
+    });
+    const txt = stripAiMarkdown((r?.candidates?.[0]?.content?.parts || []).map((x) => x.text || '').join(''))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 320);
+    return txt;
+  } catch {
+    return '';
+  }
+}
+
 const AI_AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/aac', 'audio/x-m4a', 'audio/m4a']);
 U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (req) => {
   const rawAudio = req.body?.audio;
@@ -1811,7 +1833,7 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   const hasAudio = audioData.length > 80;
   if (hasAudio && audioData.length > 1400000) fail('bad_value', 'الرسالة الصوتية طويلة جدًا، يرجى تسجيل 30 ثانية كحد أقصى.');
   const rawMsg = supClean(req.body?.message).slice(0, 600);
-  const msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : '');
+  let msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : '');
   if (!msg) fail('bad_value');
   const [c, p, allTasks] = await Promise.all([CFG(), profileOf(req.u), tasksC.find({ active: { $ne: false } }).toArray()]);
   if (!GEMINI_API_KEY) {
@@ -1937,7 +1959,13 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
         ]
       : [{ text: msg }];
     const contents = [...cleanAiHistory(req.body?.history), { role: 'user', parts: userParts }];
-    const j = await callGemini({ system, contents, tools: userTools });
+    const [j, voiceTranscript] = await Promise.all([
+      callGemini({ system, contents, tools: userTools }),
+      hasAudio ? transcribeVoiceForLog(audioMime, audioData) : Promise.resolve(''),
+    ]);
+    if (hasAudio && voiceTranscript) {
+      msg = `🎤 رسالة صوتية (${audioDur} ث): «${voiceTranscript}»`;
+    }
     const parts = j?.candidates?.[0]?.content?.parts || [];
     const fc = parts.find((x) => x.functionCall)?.functionCall;
     if (fc && fc.name === 'verify_and_repair_task') {
