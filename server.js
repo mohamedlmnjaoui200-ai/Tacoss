@@ -109,6 +109,7 @@ const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY
 const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) || (GEMINI_API_KEY.startsWith('AQ.') ? 'vertex' : 'aistudio');
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-3.5-flash-lite'];
+let lastAiError = null;
 // إعدادات الإعلانات الافتراضية (Monetag / Direct Link / Adsgram) — الأدمن يغيّرها من لوحة الإدارة ← الإعدادات ← الإعلانات
 const envNum = (k, d, min, max) => { const n = Number(process.env[k]); return Number.isFinite(n) && n >= min && n <= max ? n : d; };
 const MONETAG_ZONE_ID = (process.env.MONETAG_ZONE_ID || '12092133').trim();
@@ -524,7 +525,7 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, provider: GEMINI_PROVIDER, model: GEMINI_MODEL } })));
+app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError } })));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
@@ -1283,8 +1284,9 @@ async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
       signal: AbortSignal.timeout(22000),
     });
     const j = await r.json().catch(() => ({}));
-    if (r.ok && j.candidates && j.candidates[0]) return j;
+    if (r.ok && j.candidates && j.candidates[0]) { lastAiError = null; return j; }
     const errMsg = j?.error?.message || `Gemini HTTP ${r.status}`;
+    lastAiError = `${m} (${r.status}): ${String(errMsg).slice(0, 180)}`;
     console.error('[Gemini AI]', isVertex ? 'vertex-express' : 'aistudio', m, r.status, errMsg);
     lastErr = new Error(errMsg);
     if (r.status !== 404 && r.status !== 429 && r.status < 500) break;
@@ -1292,9 +1294,22 @@ async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
   throw lastErr || new Error('gemini_error');
 }
 
-const cleanAiHistory = (hist) => (Array.isArray(hist) ? hist.slice(-6) : [])
-  .filter((x) => x && (x.role === 'user' || x.role === 'model') && typeof x.text === 'string' && x.text.trim())
-  .map((x) => ({ role: x.role, parts: [{ text: x.text.trim().slice(0, 600) }] }));
+const cleanAiHistory = (hist) => {
+  const raw = (Array.isArray(hist) ? hist.slice(-8) : [])
+    .filter((x) => x && (x.role === 'user' || x.role === 'model') && typeof x.text === 'string' && x.text.trim())
+    .map((x) => ({ role: x.role, parts: [{ text: x.text.trim().slice(0, 600) }] }));
+  const out = [];
+  for (const item of raw) {
+    if (out.length === 0 && item.role !== 'user') continue; // Vertex AI يتطلب أن تبدأ المحادثة بـ user
+    if (out.length > 0 && out[out.length - 1].role === item.role) {
+      out[out.length - 1] = item; // منع تكرار نفس الدور مرتين متتاليتين
+    } else {
+      out.push(item);
+    }
+  }
+  if (out.length > 0 && out[out.length - 1].role === 'user') out.pop(); // الرسالة الجديدة ستكون user
+  return out;
+};
 
 function localUserAiFallback(msg, c, p) {
   const q = msg.toLowerCase();
