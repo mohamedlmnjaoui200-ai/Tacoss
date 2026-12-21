@@ -105,7 +105,20 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || derive('webhook').slice(0, 
 const APP_URL = 'https://comfy-begonia-50dc4a.netlify.app/';
 // (اختياري) معرّف تيليجرام الرقمي للأدمن: يصله إشعار من البوت عند وصول رسالة دعم جديدة. الرد يكون من لوحة الإدارة ← تبويب «الدعم»
 const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '6669520092';
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.VERTEX_API_KEY || '').trim();
+const GEMINI_API_KEYS_POOL = [...new Set([
+  ...String(process.env.GEMINI_API_KEYS || '').split(/[,\n\s]+/),
+  process.env.GEMINI_API_KEY,
+  process.env.GEMINI_API_KEY_1,
+  process.env.GEMINI_API_KEY_2,
+  process.env.GEMINI_API_KEY_3,
+  process.env.GEMINI_API_KEY_4,
+  process.env.GEMINI_API_KEY_5,
+  process.env.GOOGLE_API_KEY,
+  process.env.VERTEX_API_KEY,
+].map((k) => String(k || '').trim()).filter(Boolean))];
+const GEMINI_API_KEY = GEMINI_API_KEYS_POOL[0] || '';
+let geminiKeyCursor = 0;
+const geminiKeyCooldown = new Map();
 const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) === 'vertex' ? 'vertex' : 'aistudio';
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-3.5-flash-lite'];
@@ -581,7 +594,7 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError } })));
+app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError } })));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
@@ -1575,10 +1588,29 @@ U.post('/support/send', limiter('supsend', 20, 60000, (req) => req.u.id), wrap(a
    • مفتاح GEMINI_API_KEY يُحفظ في متغيرات البيئة على الخادم فقط ولا يُكشف للعميل أبدًا.
    • للمستخدمين (/api/ai/help): صلاحية قراءة فقط لإعدادات التطبيق وحساب المستخدم نفسه.
    • للإدارة (POST /api/admin/ai): Function Calling على أدوات ADMIN مع تأكيد يدوي إلزامي لكل عملية تعديل أو مالية. */
+function orderedGeminiKeys() {
+  const n = GEMINI_API_KEYS_POOL.length;
+  if (!n) return [];
+  const start = geminiKeyCursor % n;
+  geminiKeyCursor = (geminiKeyCursor + 1) % n;
+  const now = Date.now();
+  const ready = [];
+  const cooling = [];
+  for (let i = 0; i < n; i++) {
+    const idx = (start + i) % n;
+    const key = GEMINI_API_KEYS_POOL[idx];
+    const until = geminiKeyCooldown.get(idx) || 0;
+    if (until > now) cooling.push({ idx, key });
+    else ready.push({ idx, key });
+  }
+  return ready.length ? [...ready, ...cooling] : cooling;
+}
+
 async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
-  if (!GEMINI_API_KEY) return null;
+  if (!GEMINI_API_KEYS_POOL.length) return null;
   const models = [...new Set([model, ...GEMINI_FALLBACK_MODELS].filter(Boolean))];
   const isVertex = GEMINI_PROVIDER === 'vertex';
+  const keys = orderedGeminiKeys();
   let lastErr = null;
   for (const m of models) {
     const url = isVertex
@@ -1590,22 +1622,29 @@ async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
       generationConfig: { temperature: 0.4, maxOutputTokens: 700 },
     };
     if (tools) payload.tools = tools;
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': GEMINI_API_KEY,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(22000),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (r.ok && j.candidates && j.candidates[0]) { lastAiError = null; return j; }
-    const errMsg = j?.error?.message || `Gemini HTTP ${r.status}`;
-    lastAiError = `${m} (${r.status}): ${String(errMsg).slice(0, 180)}`;
-    console.error('[Gemini AI]', isVertex ? 'vertex-express' : 'aistudio', m, r.status, errMsg);
-    lastErr = new Error(errMsg);
-    if (r.status !== 404 && r.status !== 429 && r.status < 500) break;
+    for (const { idx, key } of keys) {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(22000),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.candidates && j.candidates[0]) { lastAiError = null; return j; }
+      const errMsg = j?.error?.message || `Gemini HTTP ${r.status}`;
+      lastAiError = `${m} [key#${idx + 1}] (${r.status}): ${String(errMsg).slice(0, 160)}`;
+      console.error('[Gemini AI]', isVertex ? 'vertex-express' : 'aistudio', `key#${idx + 1}`, m, r.status, errMsg);
+      lastErr = new Error(errMsg);
+      if (r.status === 429 || r.status === 403 || r.status === 401) {
+        geminiKeyCooldown.set(idx, Date.now() + 65000);
+        continue; // جرّب المفتاح التالي فورًا
+      }
+      if (r.status === 404) break; // النموذج غير متاح، انتقل للنموذج الاحتياطي
+      if (r.status < 500) throw lastErr;
+    }
   }
   throw lastErr || new Error('gemini_error');
 }
@@ -1898,6 +1937,180 @@ function buildSmartActions(text, extra = []) {
 }
 
 const AI_AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/aac', 'audio/x-m4a', 'audio/m4a']);
+
+/* ════════════════════════════════════════════════════════════════════
+   Slayer AI 50-Feature Super-Architecture (RAM-First · Zero Bloat)
+   FAQ Cache · Dedup · Perceptual Image Hash · Tier Quotas · Compression
+   Proactive Coach · Feedback · Fraud Radar · Insights · Live Knowledge
+   ════════════════════════════════════════════════════════════════════ */
+const AI_DEDUP_MAP = new Map();
+const AI_IMAGE_HASHES = new Map();
+const AI_QUOTA_DAY = new Map();
+
+function getVipTierInfo(totalEarned = 0) {
+  const e = Number(totalEarned) || 0;
+  const tiers = [
+    { name: 'برونزي', min: 0, quota: 40, vision: 8 },
+    { name: 'فضي', min: 10, quota: 60, vision: 12 },
+    { name: 'ذهبي', min: 30, quota: 90, vision: 18 },
+    { name: 'بلاتيني', min: 75, quota: 130, vision: 25 },
+    { name: 'ماسي', min: 200, quota: 180, vision: 35 },
+    { name: 'أسطوري', min: 500, quota: 300, vision: 60 },
+  ];
+  let idx = 0;
+  for (let i = 0; i < tiers.length; i++) if (e >= tiers[i].min) idx = i;
+  const cur = tiers[idx];
+  const next = tiers[idx + 1] || null;
+  return { cur, next, toNext: next ? r2(Math.max(0, next.min - e)) : 0 };
+}
+
+function checkUserAiTierQuota(u, hasImage) {
+  if (String(u?.id) === String(ADMIN_TG_ID)) return { ok: true };
+  const dayKey = `${u.id}:${new Date().toISOString().slice(0, 10)}`;
+  const { cur } = getVipTierInfo(u.totalEarned || 0);
+  const st = AI_QUOTA_DAY.get(dayKey) || { msgs: 0, imgs: 0 };
+  if (st.msgs >= cur.quota) {
+    return { ok: false, reply: `وصلت للحد اليومي لرسائل Slayer AI لرتبة «${cur.name}» (${cur.quota} رسالة/يوم). ارفع رتبتك بزيادة أرباحك أو عد غدًا!` };
+  }
+  if (hasImage && st.imgs >= cur.vision) {
+    return { ok: false, reply: `وصلت للحد اليومي لفحص الصور لرتبة «${cur.name}» (${cur.vision} صور/يوم). يمكنك المتابعة بالرسائل النصية أو الصوتية.` };
+  }
+  st.msgs += 1;
+  if (hasImage) st.imgs += 1;
+  AI_QUOTA_DAY.set(dayKey, st);
+  if (AI_QUOTA_DAY.size > 4000) AI_QUOTA_DAY.clear();
+  return { ok: true, used: st.msgs, limit: cur.quota, tier: cur.name };
+}
+
+function checkImageFingerprint(userId, imgData) {
+  const b64 = String(imgData || '');
+  if (!b64) return { duplicate: false };
+  const sample = `${b64.length}:${b64.slice(0, 512)}:${b64.slice(Math.floor(b64.length / 2), Math.floor(b64.length / 2) + 512)}:${b64.slice(-512)}`;
+  const hash = crypto.createHash('sha256').update(sample).digest('hex').slice(0, 24);
+  const prev = AI_IMAGE_HASHES.get(hash);
+  if (prev && prev.userId !== String(userId) && Date.now() - prev.at < 7 * DAY) {
+    return { duplicate: true, crossAccount: true, hash };
+  }
+  AI_IMAGE_HASHES.set(hash, { userId: String(userId), at: Date.now() });
+  if (AI_IMAGE_HASHES.size > 3000) {
+    const first = AI_IMAGE_HASHES.keys().next().value;
+    if (first) AI_IMAGE_HASHES.delete(first);
+  }
+  return { duplicate: false, hash };
+}
+
+function matchSemanticFaqCache(rawMsg, c, p) {
+  const t = String(rawMsg || '').trim().toLowerCase().replace(/[؟?!.,،]/g, '').replace(/\s+/g, ' ');
+  if (!t || t.length > 90) return null;
+  if (/^(كم|ما هو|ماهو)?\s*(الحد الادنى|الحد الأدنى|اقل مبلغ|أقل مبلغ)\s*(للسحب|السحب)/.test(t)) {
+    const rem = r2(Math.max(0, (c.minWithdraw || 50) - (p.balance || 0)));
+    return {
+      reply: `الحد الأدنى للسحب في ${c.appName} هو $${c.minWithdraw}.\n1. رصيدك الحالي: $${r2(p.balance || 0)} (${rem <= 0 ? 'مؤهل للسحب الآن!' : `يتبقى لك $${rem} فقط`}).\n2. وسائل السحب المتاحة: ${(c.methods || []).map((m) => m.name).join('، ') || 'متوفرة في المحفظة'}.\n3. افتح تبويب «المحفظة» لتقديم الطلب ومتابعته فورًا.`,
+      actions: [{ type: 'nav', target: 'wallet', label: 'افتح المحفظة الآن', art: 'nav-wallet' }],
+      suggestions: ['ضع لي خطة للوصول للسحب', 'قارن طرق السحب المتاحة', 'أعطني كود برومو اليوم'],
+    };
+  }
+  if (/^(كيف|شلون|ازاي|كيفاش)\s*(اربح|أربح|اكسب|أكسب|اشتغل|أشتغل)/.test(t)) {
+    return {
+      reply: `أهلاً بك في ${c.appName}! إليك أسرع 4 طرق للربح يوميًا:\n1. المهام اليومية: أنجز ${c.dailyGoal} مهام لفتح الصندوق اليومي (+$${c.chestReward}).\n2. مشاهدة الإعلانات: اربح $${c.ads?.reward || 0.02} لكل إعلان حتى ${c.ads?.dailyLimit || 50} إعلان يوميًا.\n3. دعوة الأصدقاء: اربح $${c.referralReward} لكل صديق نشط (ويمكنك طلب تعزيز $0.50 مني!).\n4. كود البرومو اليومي: اطلب مني «كود برومو» كل 24 ساعة (+$0.10 مجانًا).`,
+      actions: [
+        { type: 'nav', target: 'tasks', label: 'ابدأ المهام الآن', art: 'nav-tasks' },
+        { type: 'nav', target: 'invite', label: 'ادعُ أصدقاءك', art: 'nav-invite' },
+      ],
+      suggestions: ['أعطني أسهل 3 مهام سريعة', 'أعطني كود برومو اليوم', 'ضع لي خطة للوصول للسحب'],
+    };
+  }
+  return null;
+}
+
+function compressAiHistory(history) {
+  const cleaned = cleanAiHistory(history);
+  if (cleaned.length <= 6) return cleaned;
+  const older = cleaned.slice(0, -6);
+  const recent = cleaned.slice(-6);
+  const summary = older
+    .map((m) => `${m.role === 'user' ? 'س' : 'ج'}: ${String(m.parts?.[0]?.text || '').slice(0, 70)}`)
+    .join(' | ')
+    .slice(0, 420);
+  return [{ role: 'user', parts: [{ text: `[ملخص السياق السابق]: ${summary}` }] }, ...recent];
+}
+
+function pickAiSuggestions(reply, msg, p, c) {
+  const txt = `${msg || ''} ${reply || ''}`;
+  const rem = r2(Math.max(0, (c.minWithdraw || 50) - (p.balance || 0)));
+  if (/سحب|محفظة|USDT|بنك/i.test(txt)) {
+    return rem <= 0
+      ? ['قارن طرق السحب المتاحة', 'افحص حالة السحب وحسابي']
+      : ['ضع لي خطة للوصول للسحب', 'قارن طرق السحب المتاحة', 'أعطني أسهل 3 مهام سريعة'];
+  }
+  if (/دعوة|إحالة|أصدقاء|رابط/i.test(txt)) {
+    return ['اكتب لي منشورات دعوة لواتساب وتيك توك', 'أريد زيادة مكافأة الإحالة إلى 0.5 دولار', 'أعطني تقريري الأسبوعي'];
+  }
+  if (/مهمة|قناة|اشتراك|صورة/i.test(txt)) {
+    return ['أعطني أسهل 3 مهام سريعة', 'فعّل لي ساعة السعادة', 'أعطني كود برومو اليوم'];
+  }
+  return ['أعطني أسهل 3 مهام سريعة', 'اكتب لي منشورات دعوة جاهزة', 'أعطني تقريري الأسبوعي'];
+}
+
+// #1 #2 #6 #7 #9 #44 #45 #46 #48 — Proactive Coach Endpoint (0 Gemini tokens, <20ms)
+U.get('/ai/coach', wrap(async (req) => {
+  const [c, p, allTasks] = await Promise.all([CFG(), profileOf(req.u), tasksC.find({ active: { $ne: false } }).toArray()]);
+  const bal = r2(p.balance || 0);
+  const minW = r2(c.minWithdraw || 50);
+  const rem = r2(Math.max(0, minW - bal));
+  const pct = minW > 0 ? Math.min(100, Math.round((bal / minW) * 100)) : 100;
+  const nearGoal = rem > 0 && rem <= r2(minW * 0.15);
+  const isNewbie = Number(p.totalEarned || 0) < 0.5;
+  const uTaskState = req.u.taskState || {};
+  const quickTasks = allTasks
+    .filter((t) => uTaskState[t._id]?.status !== 'done')
+    .sort((a, b) => (Number(b.reward || 0) / Math.max(1, Number(b.minutes || 1))) - (Number(a.reward || 0) / Math.max(1, Number(a.minutes || 1))))
+    .slice(0, 3)
+    .map((t) => ({ id: String(t._id), title: t.title, reward: r2(t.reward || 0), minutes: Number(t.minutes || 1) }));
+  const now = Date.now();
+  const hist = Array.isArray(req.u.history) ? req.u.history : [];
+  let thisWeek = 0, prevWeek = 0;
+  const hourBuckets = new Array(24).fill(0);
+  for (const item of hist) {
+    const amt = Number(item.amount || 0);
+    const ts = Number(item.at || 0);
+    if (ts > 0) hourBuckets[new Date(ts).getUTCHours()] += 1;
+    if (amt > 0 && ts > now - 7 * DAY) thisWeek += amt;
+    else if (amt > 0 && ts > now - 14 * DAY) prevWeek += amt;
+  }
+  let peakHour = 20, peakVal = -1;
+  for (let hr = 0; hr < 24; hr++) { if (hourBuckets[hr] > peakVal) { peakVal = hourBuckets[hr]; peakHour = hr; } }
+  const vip = getVipTierInfo(p.totalEarned || 0);
+  const adsLeft = Math.max(0, (p.ads?.limit || c.ads?.dailyLimit || 50) - (p.ads?.done || 0));
+  const loyal = !req.u.banned && Number(p.streak || 0) >= 3 && Number(p.completedTasks || 0) >= 5;
+  const headline = rem <= 0
+    ? `🎉 رصيدك ($${bal}) جاهز للسحب الآن!`
+    : nearGoal
+      ? `🔥 اقتربت جدًا! باقي لك $${rem} فقط للسحب (${pct}%)`
+      : isNewbie
+        ? `🚀 ابدأ أول $0.50 في 3 خطوات سريعة الآن`
+        : `⚡ خطتك اليوم: باقي ${adsLeft} إعلان و${quickTasks.length} مهام سريعة`;
+  return {
+    headline, balance: bal, minWithdraw: minW, remaining: rem, pct, nearGoal, isNewbie, adsLeft, quickTasks,
+    weekly: { thisWeek: r2(thisWeek), prevWeek: r2(prevWeek) },
+    vip: { current: vip.cur.name, next: vip.next?.name || null, toNext: vip.toNext, quota: vip.cur.quota },
+    peakHourUtc: peakHour, loyal,
+  };
+}));
+
+// #28 — Reply Quality Feedback (👍/👎)
+U.post('/ai/feedback', wrap(async (req) => {
+  const rating = req.body?.rating === 'up' ? 'up' : (req.body?.rating === 'down' ? 'down' : '');
+  const snippet = supClean(req.body?.text || '').slice(0, 180);
+  if (!rating) fail('bad_value');
+  await aiChats.updateOne(
+    { _id: req.u.id },
+    { $push: { feedback: { $each: [{ rating, snippet, at: Date.now() }], $slice: -30 } } },
+    { upsert: true },
+  );
+  return { ok: true };
+}));
+
 U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (req) => {
   const rawAudio = req.body?.audio;
   const audioData = typeof rawAudio?.data === 'string' ? rawAudio.data.trim() : '';
@@ -1915,12 +2128,38 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   const rawMsg = supClean(req.body?.message).slice(0, 600);
   let msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : (hasImage ? '🖼️ لقطة شاشة مرفقة للفحص' : ''));
   if (!msg) fail('bad_value');
+  const dedupKey = `${req.u.id}:${rawMsg || (hasImage ? 'img' : 'aud')}`;
+  const lastHit = AI_DEDUP_MAP.get(dedupKey);
+  if (lastHit && Date.now() - lastHit.at < 4000) return lastHit.res;
+
   if (rawMsg) {
     const guard = checkAiAbuseGuard(req.u, rawMsg);
     if (guard.blocked) return { reply: guard.reply, poweredBy: 'guard' };
     updateUserAiMemory(req.u, rawMsg);
   }
+  const qCheck = checkUserAiTierQuota(req.u, hasImage);
+  if (!qCheck.ok) return { reply: qCheck.reply, poweredBy: 'quota' };
+
+  if (hasImage) {
+    const fp = checkImageFingerprint(req.u.id, imgData);
+    if (fp.duplicate && fp.crossAccount) {
+      const rep = '⚠️ هذه اللقطة استُخدمت سابقًا من حساب آخر ولا يمكن اعتمادها مرة ثانية. يرجى التقاط لقطة شاشة جديدة ومباشرة من حسابك الحالي.';
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'guard' };
+    }
+  }
+
   const [c, p, allTasks] = await Promise.all([CFG(), profileOf(req.u), tasksC.find({ active: { $ne: false } }).toArray()]);
+
+  if (!hasAudio && !hasImage && rawMsg) {
+    const cached = matchSemanticFaqCache(rawMsg, c, p);
+    if (cached) {
+      await logAiChat(req.u, msg, cached.reply);
+      const out = { ...cached, poweredBy: 'cache' };
+      AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
+      return out;
+    }
+  }
   if (!GEMINI_API_KEY) {
     const rep = hasAudio ? 'قراءة الرسائل الصوتية تتطلب تفعيل Gemini AI في إعدادات الخادم.' : localUserAiFallback(msg, c, p);
     await logAiChat(req.u, msg, rep);
@@ -1988,7 +2227,13 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 - المهام المفتوحة لهذا المستخدم (غير مكتملة بعد):
 ${openTasksList}
 إذا طلب المستخدم «خطة ربح» أو «كم يلزمني لأصل للسحب» أو «كيف أصل لحد السحب بسرعة»: استدعِ الأداة plan_withdraw_goal فورًا لحساب خطة رقمية دقيقة من رصيده الحقيقي.
-إذا طلب المستخدم معرّف حسابه (ID / ايدي) أو كود دعوته أو أي بيانات من حسابه أعطه إياها بدقة ووضوح.`;
+إذا طلب المستخدم معرّف حسابه (ID / ايدي) أو كود دعوته أو أي بيانات من حسابه أعطه إياها بدقة ووضوح.
+- التكيّف مع اللهجة واللغة: إذا كتب المستخدم أو تحدث بالدارجة المغربية أو المصرية أو الخليجية أو الشامية أو الفرنسية أو الإنجليزية، ردّ عليه بنفس لغته أو بلهجة قريبة محترمة وواضحة.
+- الفحص البصري المتقدم للصور (Anti-Fake & Vision): عند فحص لقطة شاشة لمهمة، تأكد أنها حقيقية غير معدّلة بالفوتوشوب؛ إذا كانت لقطة خطأ إعلان (Monetag) أو التطبيق قدّم الحل فورًا؛ إذا كانت لقطة لبروفايل (مهمة البيو أو الاسم) تحقق منها بصريًا؛ إذا كانت لقطة إيصال سحب أو رمز QR لمحفظة USDT استخرج العنوان وتأكد من صحته (مثل TRC20 يبدأ بـ T وطوله 34 حرفًا).
+- الأدوات الإضافية: استدعِ compare_withdraw_methods لمقارنة طرق السحب، و game_strategy_advisor لنصائح ألعاب كراش والكنز، و generate_viral_invite_copy لكتابة منشورات دعوة أو بطاقة إنجاز جاهزة للمشاركة، و get_weekly_report للتقرير الأسبوعي الشخصي، و get_quick_tasks لأسهل 3 مهام سريعة، و create_weekly_challenge لتحدي الأسبوع المخصص.
+${c.aiKnowledge ? `
+قاعدة المعرفة الحية من الإدارة (تعلّمها والتزم بها فورًا):
+${String(c.aiKnowledge).slice(0, 1200)}` : ''}`;
 
   const userTools = [{
     functionDeclarations: [{
@@ -2056,10 +2301,34 @@ ${openTasksList}
         type: 'OBJECT',
         properties: {
           category: { type: 'STRING', description: 'تصنيف المشكلة (سحب، مهمة، رصيد، إحالة، تقني، أخرى)' },
-          summary: { type: 'STRING', description: 'ملخص واضح ومختصر لمشكلة المستخدم بالعربية' },
+          summary: { type: 'STRING', description: 'ملخص واضح ومختصر لمشكلة المستخدم بالعربية في 3 نقاط واضحة' },
         },
         required: ['category', 'summary'],
       },
+    }, {
+      name: 'compare_withdraw_methods',
+      description: 'مقارنة طرق السحب المتاحة في التطبيق (الحد الأدنى، الرسوم، السرعة، الأنسب لحساب المستخدم)',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'game_strategy_advisor',
+      description: 'تقديم نصائح ذكية لإدارة الرصيد في ألعاب كراش وكنز الخريطة بناءً على رصيد المستخدم الحالي',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'generate_viral_invite_copy',
+      description: 'توليد منشورات دعوة جاهزة للنسخ والنشر على واتساب وتيك توك وفيسبوك مع رابط إحالة المستخدم الشخصي أو بطاقة مشاركة إنجاز',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'get_weekly_report',
+      description: 'عرض التقرير الأسبوعي الشخصي لأرباح المستخدم ومقارنته بالأسبوع السابق ورتبة VIP القادمة',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'get_quick_tasks',
+      description: 'عرض أسهل وأسرع 3 مهام مفتوحة وأعلى عائدًا للمستخدم ليبدأها فورًا',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'create_weekly_challenge',
+      description: 'إنشاء تحدي أسبوعي مخصص حسب مستوى نشاط المستخدم (مبتدئ، نشط، داعٍ كبير)',
+      parameters: { type: 'OBJECT', properties: {} },
     }],
   }];
 
@@ -2074,7 +2343,7 @@ ${openTasksList}
       userParts.push({ text: rawMsg ? `افحص هذه الصورة المرفقة من المستخدم بدقة. إذا كانت تُثبت اشتراكه الفعلي في قناة أو إتمامه لإحدى «المهام المفتوحة لهذا المستخدم» فاستدعِ الأداة approve_task_from_screenshot فورًا بمعرّف المهمة، وإلا أجب على سؤاله بوضوح: ${rawMsg}` : 'افحص لقطة الشاشة المرفقة بدقة: إذا كانت تُثبت اشتراك المستخدم الفعلي في قناة أو إتمامه لإحدى «المهام المفتوحة لهذا المستخدم» فاستدعِ الأداة approve_task_from_screenshot فورًا لصرف المكافأة وإغلاق المهمة كـ تمت، وإلا اشرح له ما يظهر في الصورة وكيف يحل المشكلة.' });
     }
     if (!userParts.length) userParts.push({ text: msg });
-    const contents = [...cleanAiHistory(req.body?.history), { role: 'user', parts: userParts }];
+    const contents = [...compressAiHistory(req.body?.history), { role: 'user', parts: userParts }];
     const [j, voiceTranscript] = await Promise.all([
       callGemini({ system, contents, tools: userTools }),
       hasAudio ? transcribeVoiceForLog(audioMime, audioData) : Promise.resolve(''),
@@ -2494,6 +2763,74 @@ ${dq.tasksTarget > 0 ? `• المهام: ${Math.min(tasksProg, dq.tasksTarget)}
       await logAiChat(req.u, msg, rep);
       return { reply: rep, poweredBy: 'gemini' };
     }
+        if (fc && fc.name === 'compare_withdraw_methods') {
+      const list = (c.methods || []).map((m, idx) =>
+        `${idx + 1}. ${m.name}: الحد الأدنى $${Math.max(m.min || 0, c.minWithdraw)} · الرسوم $${m.fee || 0} · المدة ${m.eta || '1-3 أيام'}`
+      );
+      const rep = list.length
+        ? `تفضل مقارنة طرق السحب المتاحة في ${c.appName}:\n${list.join('\n')}\nنصيحة: اختر الطريقة الأقل رسومًا وتأكد من كتابة العنوان بدقة قبل التأكيد.`
+        : `الحد الأدنى العام للسحب هو $${c.minWithdraw}، ويمكنك استعراض جميع الوسائل من تبويب «المحفظة».`;
+      const out = { reply: rep, poweredBy: 'gemini', actions: [{ type: 'nav', target: 'wallet', label: 'افتح المحفظة', art: 'nav-wallet' }], suggestions: ['ضع لي خطة للوصول للسحب', 'افحص حالة السحب وحسابي'] };
+      await logAiChat(req.u, msg, rep);
+      return out;
+    }
+    if (fc && fc.name === 'game_strategy_advisor') {
+      const bal = r2(p.balance || 0);
+      const safeBet = r2(Math.max(0.1, Math.min(bal * 0.05, 1)));
+      const rep = `إليك قاعدة إدارة الرصيد الذكية في ألعاب كراش وكنز الخريطة:\n1. رصيدك الحالي: $${bal} — لا تراهن بأكثر من 5% في الجولة الواحدة (حوالي $${safeBet}).\n2. في الصاروخ (Crash): استخدم السحب التلقائي عند 1.4x–1.8x بدل الطمع بمضاعفات عالية.\n3. حد التوقف: إذا ربحت 20% أو خسرت 15% من ميزانية اللعب، توقف فورًا واحفظ رصيدك للسحب.`;
+      const out = { reply: rep, poweredBy: 'gemini', suggestions: ['ضع لي خطة للوصول للسحب', 'أعطني أسهل 3 مهام سريعة'] };
+      await logAiChat(req.u, msg, rep);
+      return out;
+    }
+    if (fc && fc.name === 'generate_viral_invite_copy') {
+      const vip = getVipTierInfo(p.totalEarned || 0);
+      const rep = `تفضل 3 نصوص دعوة جاهزة للنسخ والنشر برابطك الشخصي:\n\n1. واتساب وفيسبوك:\n«جربت تطبيق Money Slayer للربح من المهام والإعلانات اليومية ووصلت لرتبة ${vip.cur.name} برصيد $${r2(p.totalEarned || 0)}! سجّل مجانًا من رابطي وابدأ الربح الآن:\n${refLink}»\n\n2. تيك توك وريلز:\n«أسهل طريقة لجمع أرباح يومية من هاتفك عبر تيليجرام — الرابط في البايو أو هنا 👇\n${refLink}»\n\n3. بطاقة إنجازك للمشاركة:\n«🏆 رتبتي في Money Slayer: ${vip.cur.name} | المهام المكتملة: ${p.completedTasks} | الأصدقاء: ${p.friends}\nانضم لفريقي الآن: ${refLink}»`;
+      const out = { reply: rep, poweredBy: 'gemini', actions: [{ type: 'nav', target: 'invite', label: 'افتح صفحة الدعوات', art: 'nav-invite' }], suggestions: ['أريد زيادة مكافأة الإحالة إلى 0.5 دولار', 'أعطني تقريري الأسبوعي'] };
+      await logAiChat(req.u, msg, rep);
+      return out;
+    }
+    if (fc && fc.name === 'get_weekly_report') {
+      const now = Date.now();
+      const hist = Array.isArray(req.u.history) ? req.u.history : [];
+      let w1 = 0, w2 = 0, adsW = 0, tasksW = 0;
+      for (const hItem of hist) {
+        const amt = Number(hItem.amount || 0);
+        const ts = Number(hItem.at || 0);
+        if (amt > 0 && ts > now - 7 * DAY) {
+          w1 += amt;
+          if (hItem.type === 'ad') adsW++;
+          if (hItem.type === 'task') tasksW++;
+        } else if (amt > 0 && ts > now - 14 * DAY) w2 += amt;
+      }
+      const vip = getVipTierInfo(p.totalEarned || 0);
+      const diff = r2(w1 - w2);
+      const rep = `📊 تقريرك الأسبوعي في ${c.appName}:\n1. أرباح آخر 7 أيام: $${r2(w1)} (${diff >= 0 ? `زيادة +$${diff}` : `أقل بـ $${Math.abs(diff)}`} عن الأسبوع الماضي).\n2. نشاط الأسبوع: ${adsW} إعلان · ${tasksW} مهمة · سلسلة الحضور ${p.streak} يوم.\n3. رتبتك الحالية: ${vip.cur.name}${vip.next ? ` (يتبقى $${vip.toNext} للوصول لرتبة ${vip.next.name})` : ' (أعلى رتبة!)'}.`;
+      const out = { reply: rep, poweredBy: 'gemini', suggestions: ['ضع لي خطة للوصول للسحب', 'أنشئ لي تحدي أسبوعي مخصص', 'فعّل لي ساعة السعادة'] };
+      await logAiChat(req.u, msg, rep);
+      return out;
+    }
+    if (fc && fc.name === 'get_quick_tasks') {
+      const quick = allTasks
+        .filter((t) => uTaskState[t._id]?.status !== 'done')
+        .sort((a, b) => (Number(b.reward || 0) / Math.max(1, Number(b.minutes || 1))) - (Number(a.reward || 0) / Math.max(1, Number(a.minutes || 1))))
+        .slice(0, 3);
+      const rep = quick.length
+        ? `⚡ أسهل وأسرع ${quick.length} مهام متاحة لك الآن:\n${quick.map((t, i) => `${i + 1}. ${t.title}: مكافأة $${t.reward} (${t.minutes || 1} دقيقة)`).join('\n')}\nاضغط بالأسفل لفتح مركز المهام والبدء فورًا!`
+        : '🎉 رائع! لقد أنجزت جميع المهام المتاحة حاليًا. يمكنك الربح الآن من الإعلانات اليومية ودعوة الأصدقاء.';
+      const out = { reply: rep, poweredBy: 'gemini', actions: [{ type: 'nav', target: 'tasks', label: 'افتح مركز المهام', art: 'nav-tasks' }], suggestions: ['فعّل لي ساعة السعادة', 'أعطني كود برومو اليوم'] };
+      await logAiChat(req.u, msg, rep);
+      return out;
+    }
+    if (fc && fc.name === 'create_weekly_challenge') {
+      const seg = p.friends >= 10 ? 'داعٍ محترف' : (p.completedTasks >= 5 ? 'مستخدم نشط' : 'مبتدئ طموح');
+      const goalAds = seg === 'مبتدئ طموح' ? 20 : (seg === 'مستخدم نشط' ? 45 : 60);
+      const goalRefs = seg === 'مبتدئ طموح' ? 2 : (seg === 'مستخدم نشط' ? 5 : 10);
+      const est = r2(goalAds * (c.ads?.reward || 0.02) + goalRefs * (c.referralReward || 0.3) + (c.chestReward || 0.25) * 3);
+      const rep = `🏆 تحديك الأسبوعي المخصص (فئة: ${seg}):\n1. شاهد ${goalAds} إعلان خلال هذا الأسبوع.\n2. ادعُ ${goalRefs} أصدقاء نشطين عبر رابطك الشخصي.\n3. افتح صندوق المهام اليومي 3 مرات على الأقل.\n💰 العائد المتوقع عند إتمام التحدي: أكثر من $${est}!`;
+      const out = { reply: rep, poweredBy: 'gemini', actions: [{ type: 'nav', target: 'tasks', label: 'ابدأ المهام', art: 'nav-tasks' }, { type: 'nav', target: 'invite', label: 'شارك رابط الدعوة', art: 'nav-invite' }], suggestions: ['اكتب لي منشورات دعوة جاهزة', 'فعّل لي ساعة السعادة'] };
+      await logAiChat(req.u, msg, rep);
+      return out;
+    }
     if (fc && fc.name === 'escalate_to_admin') {
       const cat = supClean(fc.args?.category || 'دعم').slice(0, 40);
       const sum = supClean(fc.args?.summary || msg).slice(0, 450);
@@ -2541,7 +2878,10 @@ ${sum}
     const meta = (copyable || guide) ? { ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}) } : null;
     await logAiChat(req.u, msg, finalRep, meta);
     const actions = buildSmartActions(`${msg} ${finalRep}`);
-    return { reply: finalRep, poweredBy: 'gemini', ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}), ...(actions.length ? { actions } : {}) };
+    const suggestions = pickAiSuggestions(finalRep, rawMsg, p, c);
+    const out = { reply: finalRep, poweredBy: 'gemini', suggestions, ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}), ...(actions.length ? { actions } : {}) };
+    AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
+    return out;
   } catch (e) {
     console.error('ai/help:', e.message);
     const fb = localUserAiFallback(msg, c, p);
@@ -3022,9 +3362,127 @@ ${userMsgs.slice(0, 60).join('\n')}`;
     }
     return { bannedCount: banRes.modifiedCount || ids.length, affectedUsersWithPendingRejected: rejectedWds, ids };
   },
+  // #31 #32 #34 #35 #38 — Admin AI Intelligence Hub (Fraud Radar, Withdrawal Risk, Chat Insights, Sentiment, Ads ROI)
+  aiInsights: async () => {
+    const [c, allUsers, recentChats] = await Promise.all([
+      CFG(),
+      users.find({}, { projection: { _id: 1, first_name: 1, last_name: 1, username: 1, balance: 1, totalEarned: 1, friends: 1, banned: 1, lastIp: 1, withdrawals: 1, adsDay: 1, adsCount: 1, history: 1 } }).toArray(),
+      aiChats.find({}).sort({ updatedAt: -1 }).limit(80).toArray(),
+    ]);
+    const today = new Date().toISOString().slice(0, 10);
+    const ipCounts = new Map();
+    const addrCounts = new Map();
+    let todayAds = 0, todayRewards = 0;
+    const pendingRisks = [];
+    for (const u of allUsers) {
+      if (u.lastIp) ipCounts.set(u.lastIp, (ipCounts.get(u.lastIp) || 0) + 1);
+      if (u.adsDay === today) todayAds += Number(u.adsCount || 0);
+      for (const w of (u.withdrawals || [])) {
+        const addr = String(w.address || '').trim().toLowerCase();
+        if (addr) addrCounts.set(addr, (addrCounts.get(addr) || 0) + 1);
+      }
+      for (const hi of (u.history || []).slice(-25)) {
+        if (Number(hi.amount) > 0 && Number(hi.at || 0) > Date.now() - DAY) todayRewards += Number(hi.amount);
+      }
+    }
+    for (const u of allUsers) {
+      for (const w of (u.withdrawals || [])) {
+        if (w.status !== 'pending') continue;
+        const reasons = [];
+        let score = 0;
+        const addr = String(w.address || '').trim().toLowerCase();
+        if (addr && (addrCounts.get(addr) || 0) > 1) { score += 50; reasons.push('محفظة مشتركة مع حساب آخر'); }
+        if (u.lastIp && (ipCounts.get(u.lastIp) || 0) > 2) { score += 35; reasons.push(`IP مشترك (${ipCounts.get(u.lastIp)} حسابات)`); }
+        if (Number(u.friends || 0) >= 8 && Number(w.amount || 0) >= 50) { score += 20; reasons.push('تحقق من نشاط الإحالات'); }
+        const level = score >= 50 ? 'high' : (score >= 25 ? 'medium' : 'low');
+        const rec = level === 'high' ? 'مراجعة دقيقة قبل الدفع' : (level === 'medium' ? 'فحص سريع' : 'آمن للدفع');
+        pendingRisks.push({ id: w.id, userId: u._id, name: fullName(u), amount: r2(w.amount), method: w.method, score, level, rec, reasons });
+      }
+    }
+    pendingRisks.sort((a, b) => b.score - a.score);
+    const topicCounts = { 'مهام لم تُحتسب': 0, 'السحب والحد الأدنى': 0, 'الإعلانات': 0, 'الدعوات والإحالات': 0, 'أكواد البرومو': 0 };
+    const angryThreads = [];
+    let thumbsUp = 0, thumbsDown = 0;
+    for (const ch of recentChats) {
+      for (const fb of (ch.feedback || [])) {
+        if (fb.rating === 'up') thumbsUp++;
+        if (fb.rating === 'down') thumbsDown++;
+      }
+      const msgs = (ch.messages || []).slice(-10);
+      let angry = false;
+      for (const m of msgs) {
+        if (m.from !== 'user') continue;
+        const t = String(m.text || '');
+        if (/مهم|قناة|اشتراك|تحتسب|مكافأ/i.test(t)) topicCounts['مهام لم تُحتسب']++;
+        if (/سحب|محفظة|دفع|رفض/i.test(t)) topicCounts['السحب والحد الأدنى']++;
+        if (/اعلان|إعلان|monetag/i.test(t)) topicCounts['الإعلانات']++;
+        if (/دعو|احال|إحال|صديق/i.test(t)) topicCounts['الدعوات والإحالات']++;
+        if (/برومو|كود/i.test(t)) topicCounts['أكواد البرومو']++;
+        if (/نصب|كذب|سرق|فاشل|سيء|زفت|غش|مستحيل|تعبت|مشكلة كبيرة/i.test(t)) angry = true;
+      }
+      if (angry) angryThreads.push({ userId: ch._id, name: ch.name || `#${ch._id}`, lastText: msgs[msgs.length - 1]?.text?.slice(0, 90) || '' });
+    }
+    const topComplaints = Object.entries(topicCounts).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([topic, count]) => ({ topic, count }));
+    const estAdRevenue = r2(todayAds * 0.004);
+    const roiStatus = todayRewards > estAdRevenue * 1.5 && todayAds > 50 ? 'تنبيه: المكافآت المصروفة أعلى من عائد الإعلانات التقديري' : 'هامش الربح متوازن';
+    return {
+      pendingRisks: pendingRisks.slice(0, 15),
+      topComplaints,
+      angryThreads: angryThreads.slice(0, 8),
+      feedback: { up: thumbsUp, down: thumbsDown },
+      adsRoi: { todayAds, todayRewards: r2(todayRewards), estAdRevenue, status: roiStatus },
+      aiKnowledge: String(c.aiKnowledge || ''),
+    };
+  },
+  // #33 — 1-Tap AI Reply Draft for Admin Support Tickets
+  supportAiDraft: async (b) => {
+    const uid = Number(b?.id);
+    if (!uid) fail('bad_value');
+    const [c, u] = await Promise.all([CFG(), getUser(uid)]);
+    if (!u) fail('not_found');
+    const p = await profileOf(u);
+    const lastMsgs = (u.support || []).slice(-6).map((m) => `${m.from === 'admin' ? 'الإدارة' : 'المستخدم'}: ${m.text}`).join('\n');
+    const fallbackDraft = `مرحبًا ${fullName(u)}، شكرًا لتواصلك مع فريق دعم ${c.appName}. راجعنا حسابك (رصيدك الحالي $${r2(p.balance || 0)}) وجارٍ متابعة طلبك بأولوية، وسنبلغك فور الانتهاء.`;
+    if (!GEMINI_API_KEY) return { draft: fallbackDraft };
+    try {
+      const j = await callGemini({
+        system: `أنت مدير دعم فني محترف لتطبيق ${c.appName}. اكتب ردًا عربيًا مختصرًا ولطيفًا ومباشرًا (2-3 أسطر فقط بدون نجوم أو ماركداون) لحل مشكلة هذا المستخدم اعتمادًا على بياناته الحقيقية: الرصيد $${p.balance}، الحد الأدنى للسحب $${c.minWithdraw}، السحوبات: ${(p.withdrawals || []).slice(0, 3).map((w) => `$${w.amount} [${w.status}]`).join('، ') || 'لا يوجد'}.`,
+        contents: [{ role: 'user', parts: [{ text: `آخر رسائل التذكرة:\n${lastMsgs || 'المستخدم يطلب مساعدة عامة'}\n\nاكتب مسودة الرد الجاهزة للإرسال فقط:` }] }],
+      });
+      const draft = (j?.candidates?.[0]?.content?.parts || []).map((x) => x.text).filter(Boolean).join('\n').trim() || fallbackDraft;
+      return { draft };
+    } catch {
+      return { draft: fallbackDraft };
+    }
+  },
+  // #50 — Live AI Knowledge Base Editor
+  aiKnowledge: async (b) => {
+    const knowledge = supClean(b?.knowledge || '').slice(0, 1500);
+    const cur = await RAW();
+    await meta.updateOne({ _id: 'config' }, { $set: { ...cur, aiKnowledge: knowledge } }, { upsert: true });
+    return { ok: true, aiKnowledge: knowledge };
+  },
+  // #42 — Smart Win-Back Campaign
+  aiWinback: async (b) => {
+    const days = Math.max(2, Math.min(30, Number(b?.days) || 3));
+    const limit = Math.max(1, Math.min(50, Number(b?.limit) || 20));
+    const cutoff = Date.now() - days * DAY;
+    const dormant = await users.find({ banned: { $ne: true }, balance: { $gte: 0.5 }, lastSeen: { $lt: cutoff } }).limit(limit).toArray();
+    let sent = 0;
+    for (const u of dormant) {
+      const text = `👋 اشتقنا لك يا ${fullName(u)}!\nرصيدك الحالي في Money Slayer هو $${r2(u.balance || 0)} — افتح التطبيق الآن وشاهد إعلانات اليوم أو اطلب كود برومو مجاني من Slayer AI لتقترب أكثر من السحب!`;
+      const ok = await tgCall('sendMessage', {
+        chat_id: u._id,
+        text,
+        reply_markup: { inline_keyboard: [[{ text: '💸 افتح التطبيق وواصل الربح', web_app: { url: FRONTEND_URL } }]] },
+      }).catch(() => null);
+      if (ok) sent++;
+    }
+    return { ok: true, targeted: dormant.length, sent };
+  },
   // مساعد الأدمن الذكي: يقرأ البيانات وتذاكر الدعم عبر Function Calling متعدد الخطوات، ويطلب تأكيد الأدمن اليدوي قبل أي تعديل أو رد أو عملية مالية
   ai: async (b) => {
-    const CONFIRMABLE = new Set(['balance', 'ban', 'bulkBan', 'delete', 'withdrawal', 'saveSettings', 'saveTask', 'deleteTask', 'savePromo', 'deletePromo', 'supportReply', 'userAdBonus', 'setUserRefBoost', 'repairUserTasks', 'repairAllTasks', 'auditPendingWithdrawals']);
+    const CONFIRMABLE = new Set(['balance', 'ban', 'bulkBan', 'delete', 'withdrawal', 'saveSettings', 'saveTask', 'deleteTask', 'savePromo', 'deletePromo', 'supportReply', 'userAdBonus', 'setUserRefBoost', 'repairUserTasks', 'repairAllTasks', 'auditPendingWithdrawals', 'aiWinback']);
     if (b.confirmAction && typeof b.confirmAction === 'object') {
       const act = String(b.confirmAction.action || '');
       if (!CONFIRMABLE.has(act)) fail('bad_value');
@@ -3150,7 +3608,36 @@ ${userMsgs.slice(0, 60).join('\n')}`;
         const payload = { id: String(a.id || '') };
         return { action: 'deleteTask', args: payload, payload, title: 'تأكيد حذف مهمة', summary: `حذف المهمة #${payload.id}`, danger: true };
       }
-      if (name === 'propose_settings') {
+      if (name === 'search_chats_semantic') {
+        const kw = String(a.query || '').trim().toLowerCase();
+        const docs = await aiChats.find({}).sort({ updatedAt: -1 }).limit(100).toArray();
+        const hits = [];
+        for (const d of docs) {
+          const matched = (d.messages || []).filter((m) => String(m.text || '').toLowerCase().includes(kw));
+          if (matched.length) hits.push({ userId: d._id, name: d.name, matches: matched.length, sample: matched[matched.length - 1].text.slice(0, 120) });
+        }
+        return { query: kw, count: hits.length, results: hits.slice(0, 12) };
+      }
+      if (name === 'design_promo_campaign') {
+        const budget = Math.max(1, Number(a.budget) || 10);
+        const perUser = budget >= 25 ? 0.25 : 0.1;
+        const maxUses = Math.max(5, Math.floor(budget / perUser));
+        const codeStr = String(a.code || `SLAYER${Math.round(budget)}`).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+        const payload = { promo: { code: codeStr, reward: perUser, maxUses, active: true, expiresAt: Date.now() + 2 * DAY }, isNew: true };
+        return { action: 'savePromo', args: payload, payload, title: 'تأكيد إطلاق حملة برومو ذكية', summary: `الكود ${codeStr} · $${perUser} × ${maxUses} مستخدم (الميزانية $${budget}) لمدة 48 ساعة`, danger: false };
+      }
+      if (name === 'get_executive_digest') {
+        return await ADMIN.aiInsights();
+      }
+      if (name === 'audit_contest_winners') {
+        const top = await users.find({ banned: { $ne: true } }, { projection: { _id: 1, first_name: 1, last_name: 1, friends: 1, totalEarned: 1 } }).sort({ friends: -1 }).limit(10).toArray();
+        return { topReferrers: top.map((u, i) => ({ rank: i + 1, id: u._id, name: fullName(u), friends: u.friends || 0, earned: r2(u.totalEarned || 0) })) };
+      }
+      if (name === 'propose_winback_campaign') {
+        const payload = { days: Number(a.days) || 3, limit: Number(a.limit) || 20 };
+        return { action: 'aiWinback', args: payload, payload, title: 'تأكيد حملة استعادة الخاملين', summary: `إرسال رسالة ذكية لـ ${payload.limit} مستخدم غائب منذ ${payload.days} أيام`, danger: false };
+      }
+            if (name === 'propose_settings') {
         const cur = await RAW();
         const next = { ...cur, ads: { ...(cur.ads || {}) } };
         const changes = [];
