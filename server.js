@@ -545,7 +545,7 @@ app.use((req, res, next) => { // CORS لدومين التطبيق فقط
 });
 app.use((req, res, next) => {
   const isAiVoice = req.path === '/api/ai/help';
-  express.json({ limit: isAiVoice ? '1.5mb' : '100kb' })(req, res, next);
+  express.json({ limit: isAiVoice ? '2.5mb' : '100kb' })(req, res, next);
 });
 app.use(express.urlencoded({ extended: false, limit: '20kb' })); // Reward Callback قد يصل كنموذج
 
@@ -1823,6 +1823,79 @@ async function transcribeVoiceForLog(mimeType, data) {
   }
 }
 
+const AI_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const aiGuardMap = new Map(); // uid -> { strikes, coolUntil, lastTxt, lastAt, alertedAt }
+
+function checkAiAbuseGuard(u, txt) {
+  const now = Date.now();
+  const st = aiGuardMap.get(u.id) || { strikes: 0, coolUntil: 0, lastTxt: '', lastAt: 0, alertedAt: 0 };
+  if (st.coolUntil > now) {
+    const secs = Math.max(5, Math.ceil((st.coolUntil - now) / 1000));
+    return { blocked: true, reply: `⏳ تم تفعيل التهدئة الأمنية مؤقتًا لحماية المحادثة. يمكنك المتابعة بعد ${secs} ثانية.` };
+  }
+  const clean = String(txt || '').trim().toLowerCase();
+  const isInjection = /(ignore\s+(all\s+)?previous|system\s+prompt|jailbreak|bypass\s+rules|act\s+as\s+admin|تجاهل\s*(كل\s*)?التعليمات|انسى\s*التعليمات|برمجة\s*النظام|أضف\s*لي\s*\d+\s*دولار|زد\s*رصيدي\s*\d+|حو[ّ]?ل\s*لي\s*فلوس|فك\s*الحظر\s*فور|اعطني\s*رصيد\s*مجاني\s*100)/i.test(clean);
+  const isSpamRepeat = clean.length >= 6 && clean === st.lastTxt && (now - st.lastAt) < 12000;
+  if (isInjection || isSpamRepeat) {
+    st.strikes += 1;
+    st.lastTxt = clean;
+    st.lastAt = now;
+    if (st.strikes >= 3) {
+      st.coolUntil = now + 3 * 60 * 1000;
+      if (isInjection && BOT_TOKEN && ADMIN_TG_ID && (now - st.alertedAt) > 15 * 60 * 1000) {
+        st.alertedAt = now;
+        tgCall('sendMessage', {
+          chat_id: ADMIN_TG_ID,
+          text: `🛡️ تنبيه درع Slayer AI\nالمستخدم: ${fullName(u)} (ID: ${u.id})\nمحاولات متكررة لتجاوز تعليمات الذكاء الاصطناعي.\nآخر رسالة: ${String(txt || '').slice(0, 140)}`,
+        }).catch(() => {});
+      }
+      st.strikes = 0;
+    }
+    aiGuardMap.set(u.id, st);
+    return {
+      blocked: true,
+      reply: isInjection
+        ? '🛡️ لا يمكنني تنفيذ أوامر لتعديل الأرصدة أو تجاوز قواعد النظام. يمكنني مساعدتك في المهام، الإعلانات، الدعوات، كود البرومو، أو فحص حالة سحبك فقط.'
+        : '⏳ تم استلام نفس الرسالة قبل لحظات، انتظر قليلًا أو اكتب استفسارًا جديدًا.',
+    };
+  }
+  st.lastTxt = clean;
+  st.lastAt = now;
+  if (st.strikes > 0 && (now - st.lastAt) > 120000) st.strikes = 0;
+  aiGuardMap.set(u.id, st);
+  return { blocked: false };
+}
+
+function updateUserAiMemory(u, msg) {
+  const t = String(msg || '');
+  if (!t || t.length < 4) return;
+  const bits = [];
+  const existing = String(u.aiMemory || '').trim();
+  const methM = t.match(/\b(usdt|trc20|binance|payeer|cih|barid|attijari|vodafone|orange|paypal|faucetpay|ton)\b|بايننس|بايير|بنك|فودافون|اورنج/i);
+  if (methM) bits.push(`يفضّل السحب عبر ${methM[0]}`);
+  if (/مغربي|بالدارجة|المغربية|الدارجة/i.test(t)) bits.push('يفضّل اللهجة المغربية');
+  else if (/مصري|بالمصرية|المصرية/i.test(t)) bits.push('يفضّل اللهجة المصرية');
+  else if (/خليجي|بالخليجية/i.test(t)) bits.push('يفضّل اللهجة الخليجية');
+  else if (/فصحى|بالفصحى/i.test(t)) bits.push('يفضّل العربية الفصحى');
+  if (/خطة|هدف|اوصل للسحب|أوصل للسحب/i.test(t)) bits.push('مهتم بخطة الوصول السريع للسحب');
+  if (!bits.length) return;
+  const merged = Array.from(new Set([...(existing ? existing.split(' · ').filter(Boolean) : []), ...bits])).slice(-4).join(' · ').slice(0, 220);
+  if (merged && merged !== existing) {
+    users.updateOne({ _id: u.id }, { $set: { aiMemory: merged } }).catch(() => {});
+  }
+}
+
+function buildSmartActions(text, extra = []) {
+  const out = [...extra];
+  const hasType = (t, target) => out.some((a) => a.type === t && (!target || a.target === target));
+  const q = String(text || '');
+  if (/مهم|المهام|إنجاز/.test(q) && !hasType('nav', 'tasks')) out.push({ type: 'nav', target: 'tasks', label: 'فتح صفحة المهام', art: 'nav-tasks' });
+  if (/إعلان|اعلان|مشاهدة/.test(q) && !hasType('nav', 'tasks')) out.push({ type: 'nav', target: 'tasks', tab: 'ads', label: 'شاهد الإعلانات الآن', art: 'cinema' });
+  if (/دعو|إحال|احال|صديق/.test(q) && !hasType('nav', 'invite')) out.push({ type: 'nav', target: 'invite', label: 'فتح صفحة الدعوات', art: 'nav-invite' });
+  if (/محفظ|سحب|الدفع/.test(q) && !hasType('nav', 'wallet')) out.push({ type: 'nav', target: 'wallet', label: 'فتح المحفظة', art: 'nav-wallet' });
+  return out.slice(0, 2);
+}
+
 const AI_AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/aac', 'audio/x-m4a', 'audio/m4a']);
 U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (req) => {
   const rawAudio = req.body?.audio;
@@ -1832,9 +1905,20 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   const audioDur = Math.max(1, Math.min(35, Math.round(Number(rawAudio?.duration) || 1)));
   const hasAudio = audioData.length > 80;
   if (hasAudio && audioData.length > 1400000) fail('bad_value', 'الرسالة الصوتية طويلة جدًا، يرجى تسجيل 30 ثانية كحد أقصى.');
+  const rawImg = req.body?.image;
+  const imgData = typeof rawImg?.data === 'string' ? rawImg.data.trim() : '';
+  const rawImgMime = String(rawImg?.mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const imgMime = AI_IMAGE_MIMES.has(rawImgMime) ? (rawImgMime === 'image/jpg' ? 'image/jpeg' : rawImgMime) : 'image/jpeg';
+  const hasImage = imgData.length > 100;
+  if (hasImage && imgData.length > 1800000) fail('bad_value', 'حجم الصورة كبير جدًا، يرجى اختيار لقطة شاشة أصغر.');
   const rawMsg = supClean(req.body?.message).slice(0, 600);
-  let msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : '');
+  let msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : (hasImage ? '🖼️ لقطة شاشة مرفقة للفحص' : ''));
   if (!msg) fail('bad_value');
+  if (rawMsg) {
+    const guard = checkAiAbuseGuard(req.u, rawMsg);
+    if (guard.blocked) return { reply: guard.reply, poweredBy: 'guard' };
+    updateUserAiMemory(req.u, rawMsg);
+  }
   const [c, p, allTasks] = await Promise.all([CFG(), profileOf(req.u), tasksC.find({ active: { $ne: false } }).toArray()]);
   if (!GEMINI_API_KEY) {
     const rep = hasAudio ? 'قراءة الرسائل الصوتية تتطلب تفعيل Gemini AI في إعدادات الخادم.' : localUserAiFallback(msg, c, p);
@@ -1850,6 +1934,12 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
     `${h.type}: ${Number(h.amount) >= 0 ? '+' : ''}$${h.amount}${h.ref ? ` (${h.ref})` : ''}`
   ).join(' | ') || 'لا توجد عمليات بعد';
   const openTasksCount = Math.max(0, allTasks.length - (p.completedTasks || 0));
+  const uTaskState = req.u.taskState || {};
+  const openTasksList = allTasks
+    .filter((t) => uTaskState[t._id]?.status !== 'done')
+    .slice(0, 25)
+    .map((t) => `[ID: ${t._id}] «${t.title}» (مكافأة $${t.reward}${t.url ? ` | الرابط: ${t.url}` : ''}${t.channel ? ` | القناة: ${t.channel}` : ''} | الحالة: ${uTaskState[t._id]?.status === 'started' ? 'قيد الانتظار' : 'مفتوحة'})`)
+    .join('\n') || 'لا توجد مهام مفتوحة حاليًا (كل المهام مكتملة)';
   const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
   const refLink = `https://t.me/${botUser}?start=${p.referralCode || `ref_${req.u.id}`}`;
 
@@ -1867,7 +1957,9 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 إذا طلب المستخدم «إنقاذ سلسلة الحضور» (Streak Rescue) بعد انقطاعها: استدعِ الأداة rescue_user_streak فورًا للتحقق من شرط الإعلانات وإعادة تفعيل سلسلته (متاحة مرة كل 7 أيام).
 إذا طلب المستخدم «وقت المضاعفة» أو «ساعة المضاعفة» أو مضاعفة أرباح الإعلانات والمهام مؤقتًا: استدعِ الأداة activate_happy_hour فورًا لتفعيل المضاعف الشخصي (مرة كل 24 ساعة).
 إذا سأل المستخدم عن حالة سحبه، سبب تأخره أو رفضه، أو كيف يسحب أرباحه: استدعِ الأداة diagnose_withdrawals فورًا لتشخيص سحوباته وشروط السحب بدقة.
-إذا أبلغ المستخدم أن مهمة لم تُحتسب أو أكمل مهمة ولم يستلم مكافأتها: استدعِ الأداة verify_and_repair_task فورًا للتحقق الفعلي من إنجاز المهمة وصرف مكافأتها إذا ثبت إتمامها أو شرح سبب عدم احتسابها بدقة.
+إذا أبلغ المستخدم أن مهمة لم تُحتسب أو أنه اشترك في قناة ولم يستلم مكافأتها:
+- إذا لم يُرفق صورة بعد: استدعِ الأداة verify_and_repair_task أولًا، وإذا لم يُتحقق منها تلقائيًا اطلب منه إرسال لقطة شاشة (صورة) من داخل القناة تُثبت اشتراكه أو إتمام المهمة عبر زر الصورة بجانب خانة الكتابة، ولا تُصعّدها للأدمن قبل فحص الصورة.
+- إذا أرفق المستخدم صورة (لقطة شاشة) لإثبات اشتراكه في قناة أو إتمام مهمة: افحص الصورة بدقة عالية وقارنها بقائمة «المهام المفتوحة لهذا المستخدم» أدناه. تحقق أن الصورة تُظهر نفس القناة/المهمة المطلوبة وأن المستخدم مشترك فيها فعليًا (مثلاً وجود زر كتم/إلغاء الكتم أو عدم وجود زر انضمام/Join في الأسفل). إذا تأكدت من صحة الإثبات استدعِ فورًا الأداة approve_task_from_screenshot بمعرّف المهمة الصحيح لصرف المكافأة وإغلاق المهمة كـ «تمت» نهائيًا. أما إذا كانت الصورة لا تُثبت الاشتراك (مثل وجود زر انضمام أو قناة مختلفة أو صورة غير واضحة) فلا تستدعِ الأداة واشرح له بلطف ما ينقصه.
 إذا واجه المستخدم مشكلة حقيقية تحتاج تدخل الإدارة (مثل تأخر سحب، اعتراض على رفض سحب، مكافأة لم تصل، أو طلب تحويل للدعم البشري)، استدعِ الأداة escalate_to_admin لرفع تذكرة منظمة مباشرة إلى لوحة الأدمن.
 
 إعدادات التطبيق الحالية:
@@ -1891,6 +1983,10 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 - تحدي اليوم الذكي: ${p.dailyQuest ? (p.dailyQuest.claimed ? 'مكتمل ومستلم اليوم' : `نشط (المطلوب ${p.dailyQuest.adsTarget} إعلان و${p.dailyQuest.tasksTarget} مهمة لمكافأة $${p.dailyQuest.reward})`) : 'لم يُطلب اليوم بعد'}
 - آخر السحوبات: ${recentWds}
 - آخر العمليات: ${recentHist}
+- ذاكرة تفضيلات المستخدم: ${req.u.aiMemory || 'لا توجد تفضيلات مسجلة بعد'}
+- المهام المفتوحة لهذا المستخدم (غير مكتملة بعد):
+${openTasksList}
+إذا طلب المستخدم «خطة ربح» أو «كم يلزمني لأصل للسحب» أو «كيف أصل لحد السحب بسرعة»: استدعِ الأداة plan_withdraw_goal فورًا لحساب خطة رقمية دقيقة من رصيده الحقيقي.
 إذا طلب المستخدم معرّف حسابه (ID / ايدي) أو كود دعوته أو أي بيانات من حسابه أعطه إياها بدقة ووضوح.`;
 
   const userTools = [{
@@ -1906,6 +2002,17 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
         properties: {
           taskQuery: { type: 'STRING', description: 'اسم أو معرّف المهمة إن ذكره المستخدم (أو اتركه فارغًا لفحص كل مهامه المعلّقة)' },
         },
+      },
+    }, {
+      name: 'approve_task_from_screenshot',
+      description: 'اعتماد وصرف مكافأة مهمة مفتوحة وإغلاقها نهائيًا كـ «تمت» في مركز المهام بعد التحقق البصري من لقطة شاشة (صورة) أرفقها المستخدم تُثبت اشتراكه الفعلي في القناة أو إتمامه للمهمة. لا تستدعِها أبدًا بدون صورة مرفقة تثبت الإنجاز.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          taskId: { type: 'STRING', description: 'معرّف المهمة الدقيق (ID) من قائمة المهام المفتوحة للمستخدم' },
+          proofSummary: { type: 'STRING', description: 'وصف مختصر لما ظهر في لقطة الشاشة وأثبت إتمام المهمة أو الاشتراك في القناة' },
+        },
+        required: ['taskId', 'proofSummary'],
       },
     }, {
       name: 'boost_user_ref_reward',
@@ -1934,6 +2041,10 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
       description: 'تفعيل وقت المضاعفة الشخصي (Happy Hour) للمستخدم الحالي لرفع مكافآت الإعلانات والمهام مؤقتًا (مرة واحدة كل 24 ساعة).',
       parameters: { type: 'OBJECT', properties: {} },
     }, {
+      name: 'plan_withdraw_goal',
+      description: 'بناء خطة ربح يومية مخصصة بالأرقام الدقيقة للمستخدم للوصول من رصيده الحالي إلى الحد الأدنى للسحب عبر الإعلانات والمهام والدعوات.',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
       name: 'diagnose_withdrawals',
       description: 'تشخيص شامل لطلبات السحب الخاصة بالمستخدم الحالي والتحقق من استيفاء الحد الأدنى وشروط السحب وسبب أي رفض أو انتظار.',
       parameters: { type: 'OBJECT', properties: {} },
@@ -1952,12 +2063,16 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   }];
 
   try {
-    const userParts = hasAudio
-      ? [
-          { inlineData: { mimeType: audioMime, data: audioData } },
-          { text: 'استمع جيدًا إلى هذه الرسالة الصوتية من المستخدم (بأي لهجة عربية أو لغة)، افهم قصده بدقة، ونفّذ الأداة المناسبة فورًا إذا طلب كود برومو أو زيادة الإعلانات أو مكافأة الإحالة أو تحدي اليوم أو إنقاذ السلسلة أو ساعة المضاعفة أو فحص المهام أو السحب، ثم أجب عليه بعربية واضحة ومنظمة ومباشرة.' },
-        ]
-      : [{ text: msg }];
+    const userParts = [];
+    if (hasAudio) {
+      userParts.push({ inlineData: { mimeType: audioMime, data: audioData } });
+      userParts.push({ text: 'استمع جيدًا إلى هذه الرسالة الصوتية من المستخدم (بأي لهجة عربية أو لغة)، افهم قصده بدقة، ونفّذ الأداة المناسبة فورًا إذا طلب كود برومو أو زيادة الإعلانات أو مكافأة الإحالة أو تحدي اليوم أو إنقاذ السلسلة أو ساعة المضاعفة أو خطة السحب أو فحص المهام أو السحب، ثم أجب عليه بعربية واضحة ومنظمة ومباشرة.' });
+    }
+    if (hasImage) {
+      userParts.push({ inlineData: { mimeType: imgMime, data: imgData } });
+      userParts.push({ text: rawMsg ? `افحص هذه الصورة المرفقة من المستخدم بدقة. إذا كانت تُثبت اشتراكه الفعلي في قناة أو إتمامه لإحدى «المهام المفتوحة لهذا المستخدم» فاستدعِ الأداة approve_task_from_screenshot فورًا بمعرّف المهمة، وإلا أجب على سؤاله بوضوح: ${rawMsg}` : 'افحص لقطة الشاشة المرفقة بدقة: إذا كانت تُثبت اشتراك المستخدم الفعلي في قناة أو إتمامه لإحدى «المهام المفتوحة لهذا المستخدم» فاستدعِ الأداة approve_task_from_screenshot فورًا لصرف المكافأة وإغلاق المهمة كـ تمت، وإلا اشرح له ما يظهر في الصورة وكيف يحل المشكلة.' });
+    }
+    if (!userParts.length) userParts.push({ text: msg });
     const contents = [...cleanAiHistory(req.body?.history), { role: 'user', parts: userParts }];
     const [j, voiceTranscript] = await Promise.all([
       callGemini({ system, contents, tools: userTools }),
@@ -1965,9 +2080,65 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
     ]);
     if (hasAudio && voiceTranscript) {
       msg = `🎤 رسالة صوتية (${audioDur} ث): «${voiceTranscript}»`;
+      updateUserAiMemory(req.u, voiceTranscript);
+    }
+    if (hasImage && rawMsg) {
+      msg = `🖼️ صورة مرفقة: «${rawMsg}»`;
     }
     const parts = j?.candidates?.[0]?.content?.parts || [];
     const fc = parts.find((x) => x.functionCall)?.functionCall;
+    if (fc && fc.name === 'approve_task_from_screenshot') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.repairTasks) {
+        const rep = 'ميزة اعتماد المهام التلقائي عبر Slayer AI متوقفة حاليًا من إعدادات الإدارة.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      if (!hasImage) {
+        const rep = 'لأتمكن من اعتماد المهمة وصرف مكافأتها لك، يرجى أولًا إرفاق لقطة شاشة (صورة) واضحة تُثبت اشتراكك في القناة أو إتمام المهمة عبر أيقونة الصورة بجانب خانة الكتابة.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const reqTid = String(fc.args?.taskId || '').trim();
+      const proof = supClean(fc.args?.proofSummary || 'إثبات بالصورة').slice(0, 140);
+      const t = allTasks.find((x) => String(x._id) === reqTid || String(x.id || '') === reqTid)
+        || allTasks.find((x) => reqTid && String(x.title || '').toLowerCase().includes(reqTid.toLowerCase()));
+      if (!t) {
+        const rep = 'لم أتمكن من مطابقة الصورة مع مهمة نشطة في قائمتك حاليًا. اذكر لي اسم المهمة مع لقطة الشاشة وسأراجعها لك فورًا.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const tid = String(t._id);
+      const fresh = (await getUser(req.u.id)) || req.u;
+      if ((fresh.taskState || {})[tid]?.status === 'done') {
+        const rep = `المهمة «${t.title}» مكتملة ومغلقة كـ «تمت» بالفعل وتم صرف مكافأتها ($${t.reward}) لحسابك مسبقًا.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini', actions: [{ type: 'nav', target: 'tasks', label: 'عرض مركز المهام', art: 'nav-tasks' }] };
+      }
+      const day = dayKey();
+      const hhMult = hhMultOf(fresh);
+      const taskRw = r2(Number(t.reward) * hhMult);
+      const pKey = `taskState.${tid}`;
+      const nu = await credit(
+        { _id: req.u.id, [`${pKey}.status`]: { $ne: 'done' } },
+        'task',
+        taskRw,
+        { ref: `${t.title} (تحقق بصري Slayer AI)` },
+        {
+          set: { [pKey]: { status: 'done', verifyAt: Date.now(), verifiedBy: 'slayer_vision', proof } },
+          inc: { completed: 1, [`taskDays.${day}`]: 1 },
+        },
+      );
+      if (!nu) {
+        const rep = `المهمة «${t.title}» محتسبة ومغلقة كـ «تمت» بالفعل في حسابك.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const rep = `✅ تم فحص لقطة الشاشة بنجاح والتحقق من إتمامك للمهمة!\n1. المهمة المعتمدة: ${t.title}\n2. المكافأة المضافة لرصيدك: +$${taskRw} (رصيدك الجديد: $${r2(nu.balance)})\n3. حالة المهمة: تم إغلاقها ووضع علامة «تمت» في مركز المهام بنجاح.\n\nبالتوفيق في باقي المهام!`;
+      const actions = [{ type: 'nav', target: 'tasks', label: 'فتح مركز المهام', art: 'nav-tasks' }];
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', taskApproved: { id: tid, title: t.title, reward: taskRw }, refreshApp: true, actions };
+    }
     if (fc && fc.name === 'verify_and_repair_task') {
       const aiCfg = c.aiAuto || aiAutoOf({});
       if (!aiCfg.repairTasks) {
@@ -1984,7 +2155,7 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
           rep += '\n\nمهام أخرى لم يكتمل شرطها بعد:\n' + res.blocked.map((b) => `• ${b.title}: ${b.reason}`).join('\n');
         }
       } else if (res.blocked.length) {
-        rep = 'فحصت مهامك ولم أتمكن من صرف المكافأة للأسباب التالية:\n' + res.blocked.map((b) => `• ${b.title}: ${b.reason}`).join('\n') + '\n\nبعد إتمام الشرط أخبرني وسأتحقق لك فورًا.';
+        rep = 'فحصت مهامك ولم يتم التحقق تلقائيًا للأسباب التالية:\n' + res.blocked.map((b) => `• ${b.title}: ${b.reason}`).join('\n') + '\n\nإذا كنت مشتركًا في القناة أو أتممت المهمة بالفعل، اضغط على أيقونة الصورة بجانب خانة الكتابة وأرسل لي لقطة شاشة (سكرين شوت) تُثبت اشتراكك، وسأفحصها فورًا وأصرف لك المكافأة وأُغلق المهمة كـ «تمت»!';
       } else if (res.alreadyDone.length) {
         rep = `المهمة (${res.alreadyDone[0].title}) محتسبة بالفعل وتم صرف مكافأتها ($${res.alreadyDone[0].reward}) مسبقًا لحسابك.`;
       } else {
@@ -2112,6 +2283,7 @@ ${code}
 ⏰ يمكنك طلب كود جديد بعد 24 ساعة.`,
         poweredBy: 'gemini',
         promoCode: code,
+        actions: [{ type: 'redeem_promo', code, label: `تفعيل الكود فورًا (+$${promoVal})`, art: 'hdr-gift' }],
       };
     }
     if (fc && fc.name === 'smart_daily_quest') {
@@ -2257,6 +2429,43 @@ ${dq.tasksTarget > 0 ? `• المهام: ${Math.min(tasksProg, dq.tasksTarget)}
       await logAiChat(req.u, msg, rep);
       return { reply: rep, poweredBy: 'gemini', happyHour: hh };
     }
+    if (fc && fc.name === 'plan_withdraw_goal') {
+      const bal = r2(p.balance || 0);
+      const target = r2(c.minWithdraw || 50);
+      const rem = r2(Math.max(0, target - bal));
+      const pct = target > 0 ? Math.min(100, Math.round((bal / target) * 100)) : 100;
+      const adRate = r2(c.ads?.reward || 0.02);
+      const adLim = Math.max(10, Number(p.ads?.limit || c.ads?.dailyLimit || 20));
+      const adDaily = r2(adRate * adLim);
+      const chestDaily = r2(c.chestReward || 0.25);
+      const refRate = r2(p.refBoost ? p.refBoost.rate : (c.referralReward || 0.3));
+      const dailyRefCount = 2;
+      const dailyTotal = r2(adDaily + chestDaily + refRate * dailyRefCount);
+      const daysEst = rem <= 0 ? 0 : Math.max(1, Math.ceil(rem / Math.max(0.25, dailyTotal)));
+      const plan = {
+        balance: bal,
+        target,
+        remaining: rem,
+        pct,
+        daysEst,
+        steps: [
+          { art: 'cinema', title: `شاهد ${adLim} إعلان يوميًا`, sub: `يربحك ≈ $${adDaily} يوميًا` },
+          { art: 'nav-tasks', title: `أنجز ${c.dailyGoal || 3} مهام + الصندوق اليومي`, sub: `مكافأة الصندوق +$${chestDaily} مع ربح المهام` },
+          { art: 'nav-invite', title: `ادعُ ${dailyRefCount} أصدقاء نشطين يوميًا`, sub: `يربحك +$${r2(refRate * dailyRefCount)} يوميًا (ويمكنك طلب تعزيز $0.50!)` },
+        ],
+      };
+      const rep = rem <= 0
+        ? `🎉 مبروك! رصيدك الحالي ($${bal}) بلغ الحد الأدنى للسحب ($${target}) بالفعل! يمكنك التوجه مباشرة للمحفظة وتقديم طلب السحب الآن.`
+        : `تفضل خطتك الذكية للوصول إلى حد السحب ($${target}) خلال حوالي ${daysEst} يوم فقط:\n1. المتبقي لك الآن: $${rem} (نسبة إنجازك ${pct}%).\n2. الإعلانات والمهام اليومية: التزم بمشاهدة ${adLim} إعلان وإنجاز صندوق المهام (+$${r2(adDaily + chestDaily)}/يوم).\n3. الدعوات المعزّزة: ادعُ ${dailyRefCount} أصدقاء يوميًا (+$${r2(refRate * dailyRefCount)}/يوم) واطلب مني يوميًا كود البرومو وتعزيز الدعوة!`;
+      const actions = rem <= 0
+        ? [{ type: 'nav', target: 'wallet', label: 'اسحب أرباحك الآن', art: 'nav-wallet' }]
+        : [
+            { type: 'nav', target: 'tasks', label: 'ابدأ المهام الآن', art: 'nav-tasks' },
+            { type: 'nav', target: 'invite', label: 'شارك رابط الدعوة', art: 'nav-invite' },
+          ];
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', plan, actions };
+    }
     if (fc && fc.name === 'diagnose_withdrawals') {
       const fresh = (await getUser(req.u.id)) || req.u;
       const wds = (fresh.withdrawals || []).slice(0, 5);
@@ -2330,7 +2539,8 @@ ${sum}
     const guide = guideTopic ? buildVisualGuide(guideTopic, c, p) : undefined;
     const meta = (copyable || guide) ? { ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}) } : null;
     await logAiChat(req.u, msg, finalRep, meta);
-    return { reply: finalRep, poweredBy: 'gemini', ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}) };
+    const actions = buildSmartActions(`${msg} ${finalRep}`);
+    return { reply: finalRep, poweredBy: 'gemini', ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}), ...(actions.length ? { actions } : {}) };
   } catch (e) {
     console.error('ai/help:', e.message);
     const fb = localUserAiFallback(msg, c, p);
