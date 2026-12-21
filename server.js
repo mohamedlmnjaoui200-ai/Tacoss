@@ -106,7 +106,7 @@ const APP_URL = process.env.APP_URL || '';
 // (اختياري) معرّف تيليجرام الرقمي للأدمن: يصله إشعار من البوت عند وصول رسالة دعم جديدة. الرد يكون من لوحة الإدارة ← تبويب «الدعم»
 const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '';
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.VERTEX_API_KEY || '').trim();
-const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) || (GEMINI_API_KEY.startsWith('AQ.') ? 'vertex' : 'aistudio');
+const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) === 'vertex' ? 'vertex' : 'aistudio';
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-3.5-flash-lite'];
 let lastAiError = null;
