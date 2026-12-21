@@ -105,9 +105,10 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || derive('webhook').slice(0, 
 const APP_URL = process.env.APP_URL || '';
 // (اختياري) معرّف تيليجرام الرقمي للأدمن: يصله إشعار من البوت عند وصول رسالة دعم جديدة. الرد يكون من لوحة الإدارة ← تبويب «الدعم»
 const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '';
-const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.VERTEX_API_KEY || '').trim();
+const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) || (GEMINI_API_KEY.startsWith('AQ.') ? 'vertex' : 'aistudio');
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-const GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.0-flash'];
 // إعدادات الإعلانات الافتراضية (Monetag / Direct Link / Adsgram) — الأدمن يغيّرها من لوحة الإدارة ← الإعدادات ← الإعلانات
 const envNum = (k, d, min, max) => { const n = Number(process.env[k]); return Number.isFinite(n) && n >= min && n <= max ? n : d; };
 const MONETAG_ZONE_ID = (process.env.MONETAG_ZONE_ID || '12092133').trim();
@@ -117,7 +118,7 @@ const ADS_DAILY_LIMIT = Math.round(envNum('ADS_DAILY_LIMIT', 50, 1, 10000));
 const ADS_DURATION = Math.round(envNum('ADS_DURATION', 15, 3, 180));
 const ADS_COOLDOWN = Math.round(envNum('ADS_COOLDOWN', 10, 0, 86400));
 // روابط رسالة الترحيب (/start) — يمكن تغييرها من متغيرات البيئة دون تعديل الكود
-const FRONTEND_URL = APP_URL || 'https://gleaming-figolla-da755c.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
+const FRONTEND_URL = APP_URL || 'https://comfy-begonia-50dc4a.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
 const CHANNEL_URL = process.env.CHANNEL_URL || 'https://t.me/moneyslayerchannel';  // رابط القناة
 const GROUP_URL = process.env.GROUP_URL || 'https://t.me/moneyslayergroup';        // رابط المجموعة
 const INIT_MAX_AGE = 24 * 3600; // ثانية — عمر initData المسموح
@@ -1259,20 +1260,33 @@ U.post('/support/send', limiter('supsend', 20, 60000, (req) => req.u.id), wrap(a
    • للإدارة (POST /api/admin/ai): Function Calling على أدوات ADMIN مع تأكيد يدوي إلزامي لكل عملية تعديل أو مالية. */
 async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
   if (!GEMINI_API_KEY) return null;
-  const models = [model, ...(model === GEMINI_FALLBACK_MODEL ? [] : [GEMINI_FALLBACK_MODEL])];
+  const models = [...new Set([model, ...GEMINI_FALLBACK_MODELS].filter(Boolean))];
+  const isVertex = GEMINI_PROVIDER === 'vertex';
   let lastErr = null;
   for (const m of models) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    const url = isVertex
+      ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`;
     const payload = {
       systemInstruction: { parts: [{ text: system }] },
       contents,
       generationConfig: { temperature: 0.4, maxOutputTokens: 700 },
     };
     if (tools) payload.tools = tools;
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(22000) });
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': GEMINI_API_KEY,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(22000),
+    });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.candidates && j.candidates[0]) return j;
-    lastErr = new Error(j?.error?.message || `Gemini HTTP ${r.status}`);
+    const errMsg = j?.error?.message || `Gemini HTTP ${r.status}`;
+    console.error('[Gemini AI]', isVertex ? 'vertex-express' : 'aistudio', m, r.status, errMsg);
+    lastErr = new Error(errMsg);
     if (r.status !== 404 && r.status !== 429 && r.status < 500) break;
   }
   throw lastErr || new Error('gemini_error');
