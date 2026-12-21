@@ -108,7 +108,7 @@ const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '';
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.VERTEX_API_KEY || '').trim();
 const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) || (GEMINI_API_KEY.startsWith('AQ.') ? 'vertex' : 'aistudio');
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.0-flash'];
+const GEMINI_FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-3.5-flash-lite'];
 // إعدادات الإعلانات الافتراضية (Monetag / Direct Link / Adsgram) — الأدمن يغيّرها من لوحة الإدارة ← الإعدادات ← الإعلانات
 const envNum = (k, d, min, max) => { const n = Number(process.env[k]); return Number.isFinite(n) && n >= min && n <= max ? n : d; };
 const MONETAG_ZONE_ID = (process.env.MONETAG_ZONE_ID || '12092133').trim();
@@ -524,7 +524,7 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount() })));
+app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, provider: GEMINI_PROVIDER, model: GEMINI_MODEL } })));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
@@ -1268,7 +1268,7 @@ async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
       ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
       : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`;
     const payload = {
-      systemInstruction: { parts: [{ text: system }] },
+      systemInstruction: { role: 'system', parts: [{ text: system }] },
       contents,
       generationConfig: { temperature: 0.4, maxOutputTokens: 700 },
     };
@@ -1545,7 +1545,7 @@ const ADMIN = {
     if (b.confirmAction && typeof b.confirmAction === 'object') {
       const act = String(b.confirmAction.action || '');
       if (!CONFIRMABLE.has(act)) fail('bad_value');
-      const result = await ADMIN[act](b.confirmAction.args || {});
+      const result = await ADMIN[act](b.confirmAction.args || b.confirmAction.payload || {});
       return { reply: '✅ تم تنفيذ الإجراء بنجاح وتحديث البيانات.', executed: { action: act, result } };
     }
     const msg = supClean(b.message).slice(0, 800);
@@ -1576,7 +1576,12 @@ const ADMIN = {
 لا تخترع أي أرقام. للعمليات الحساسة (تعديل الرصيد، الحظر، السحوبات، إنشاء المهام أو الأكواد) استخدم أدوات propose_* ليؤكدها الأدمن يدويًا.`;
 
     const contents = [...cleanAiHistory(b.history), { role: 'user', parts: [{ text: msg }] }];
-    const j1 = await callGemini({ system, contents, tools });
+    let j1;
+    try {
+      j1 = await callGemini({ system, contents, tools });
+    } catch (e) {
+      return { reply: `⚠️ تعذّر الاتصال بـ Gemini (${GEMINI_PROVIDER}): ${e.message}` };
+    }
     const parts1 = j1?.candidates?.[0]?.content?.parts || [];
     const fc = parts1.find((p) => p.functionCall)?.functionCall;
     if (!fc) {
