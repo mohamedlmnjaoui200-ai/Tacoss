@@ -104,7 +104,7 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || (process.env.VERCEL_PROJECT_PRODUC
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || derive('webhook').slice(0, 48);
 const APP_URL = process.env.APP_URL || '';
 // (اختياري) معرّف تيليجرام الرقمي للأدمن: يصله إشعار من البوت عند وصول رسالة دعم جديدة. الرد يكون من لوحة الإدارة ← تبويب «الدعم»
-const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '';
+const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '6669520092';
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.VERTEX_API_KEY || '').trim();
 const GEMINI_PROVIDER = ((process.env.GEMINI_PROVIDER || '').trim().toLowerCase()) === 'vertex' ? 'vertex' : 'aistudio';
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
@@ -312,7 +312,33 @@ const adsOf = (a) => ({
   directLink: String(a?.directLink || ''),
   blockId: String(a?.blockId || ''),
 });
-const CFG = async () => { const c = await RAW(); return { ...c, ads: adsOf(c.ads), methods: (c.methods || []).filter((m) => m.enabled !== false) }; };
+const aiAutoOf = (raw = {}) => ({
+  repairTasks: raw?.repairTasks !== false,
+  strictVerify: raw?.strictVerify !== false,
+  dailyPromo: raw?.dailyPromo !== false,
+  promoReward: Math.max(0.01, Math.min(5, Number(raw?.promoReward) || 0.1)),
+  adBoost: raw?.adBoost !== false,
+  adBoostCap: Math.max(1, Math.min(500, Math.round(Number(raw?.adBoostCap) || AI_AD_BONUS_CAP))),
+  refBoost: raw?.refBoost !== false,
+  refBoostRate: Math.max(0.05, Math.min(20, r2(Number(raw?.refBoostRate) || 0.5))),
+  refBoostUses: Math.max(1, Math.min(50, Math.round(Number(raw?.refBoostUses) || 2))),
+  smartQuest: raw?.smartQuest !== false,
+  questReward: Math.max(0.01, Math.min(5, r2(Number(raw?.questReward) || 0.15))),
+  questAds: Math.max(1, Math.min(200, Math.round(Number(raw?.questAds) || 10))),
+  questTasks: Math.max(0, Math.min(20, Math.round(Number(raw?.questTasks ?? 2)))),
+  streakRescue: raw?.streakRescue !== false,
+  rescueAdsReq: Math.max(0, Math.min(50, Math.round(Number(raw?.rescueAdsReq ?? 5)))),
+  happyHour: raw?.happyHour !== false,
+  happyHourMult: Math.max(1.05, Math.min(3, r2(Number(raw?.happyHourMult) || 1.25))),
+  happyHourMins: Math.max(5, Math.min(120, Math.round(Number(raw?.happyHourMins) || 15))),
+  dailyReport: raw?.dailyReport !== false,
+  dailyReportHour: Math.max(0, Math.min(23, Math.round(Number(raw?.dailyReportHour ?? 21)))),
+  wdAutoAudit: raw?.wdAutoAudit !== false,
+  wdMinRefTasks: Math.max(0, Math.min(20, Math.round(Number(raw?.wdMinRefTasks ?? 1)))),
+  wdMinRefAds: Math.max(0, Math.min(50, Math.round(Number(raw?.wdMinRefAds ?? 1)))),
+});
+const hhMultOf = (u, now = Date.now()) => (u?.happyHour && Number(u.happyHour.expiresAt) > now && Number(u.happyHour.mult) > 1 ? Number(u.happyHour.mult) : 1);
+const CFG = async () => { const c = await RAW(); return { ...c, ads: adsOf(c.ads), aiAuto: aiAutoOf(c.aiAuto), methods: (c.methods || []).filter((m) => m.enabled !== false) }; };
 
 const mkUser = (id, o = {}) => ({
   id, first_name: '', last_name: '', username: '', photo_url: '', balance: 0, totalEarned: 0, referralEarnings: 0, completed: 0, streak: 0,
@@ -359,6 +385,9 @@ async function profileOf(u) {
     daily: dailyOf(u, c),
     milestonesClaimed: u.milestones || [], history: (u.history || []).slice(0, 60), withdrawals: (u.withdrawals || []).slice(0, 20),
     ads: { done: (u.adDays || {})[day] || 0, limit: adLimitOf(u, c.ads, day), bonus: adBonusOf(u, day), reward: c.ads.reward, nextAt: u.lastAd && now < u.lastAd + c.ads.cooldown * 1000 ? u.lastAd + c.ads.cooldown * 1000 : 0 },
+    refBoost: (u.refBoost && Number(u.refBoost.remaining) > 0) ? { rate: r2(u.refBoost.rate), remaining: Number(u.refBoost.remaining), total: Number(u.refBoost.total || u.refBoost.remaining), grantedAt: u.refBoost.grantedAt || 0 } : null,
+    happyHour: (u.happyHour && Number(u.happyHour.expiresAt) > now) ? { mult: Number(u.happyHour.mult), expiresAt: Number(u.happyHour.expiresAt) } : null,
+    dailyQuest: (u.dailyQuest && u.dailyQuest.day === day) ? u.dailyQuest : null,
   };
 }
 const publicTask = (t, u) => {
@@ -383,17 +412,28 @@ async function applyReferral(u, refId, c) {
   const inviter = await getUser(refId);
   if (!inviter) { console.log(`[ref] skip: inviter ${refId} not found (referred ${u.id})`); return null; }
   if (inviter.banned) { console.log(`[ref] skip: inviter ${refId} banned`); return null; }
-  const rw = r2(c.referralReward);
   // ربط ذرّي: ينجح مرة واحدة فقط لهذا الحساب
-  const claim = await users.updateOne({ _id: u.id, invitedBy: 0 }, { $set: { invitedBy: inviter.id, refBonus: rw } });
+  const claim = await users.updateOne({ _id: u.id, invitedBy: 0 }, { $set: { invitedBy: inviter.id, refBonus: r2(c.referralReward) } });
   if (!claim.modifiedCount) return null;
+  // فحص واستهلاك تعزيز مكافأة الإحالة ذرّيًا إن كان مفعّلاً لدى المُحيل (يعود تلقائيًا للمكافأة العادية بعد نفاد العدد)
+  const boostHit = await users.findOneAndUpdate(
+    { _id: inviter.id, 'refBoost.remaining': { $gt: 0 } },
+    { $inc: { 'refBoost.remaining': -1 } },
+    { returnDocument: 'after' },
+  );
+  const boosted = !!(boostHit && Number(boostHit.refBoost?.rate) > 0);
+  const rw = r2(boosted ? Number(boostHit.refBoost.rate) : c.referralReward);
+  if (boosted && rw !== r2(c.referralReward)) {
+    await users.updateOne({ _id: u.id }, { $set: { refBonus: rw } }).catch(() => {});
+  }
   try {
-    if (rw > 0) await credit({ _id: inviter.id }, 'referral', rw, { ref: u.first_name || 'صديق' }, { expr: { referralEarnings: rnd('$referralEarnings', rw) } });
-  } catch (e) { // تراجع عن الربط كي لا يُحسب صديق بلا مكافأة
+    if (rw > 0) await credit({ _id: inviter.id }, 'referral', rw, { ref: u.first_name || 'صديق', ...(boosted ? { boosted: true } : {}) }, { expr: { referralEarnings: rnd('$referralEarnings', rw) } });
+  } catch (e) { // تراجع عن الربط والتعزيز كي لا يُحسب صديق بلا مكافأة
     await users.updateOne({ _id: u.id }, { $set: { invitedBy: 0, refBonus: 0 } }).catch(() => {});
+    if (boosted) await users.updateOne({ _id: inviter.id }, { $inc: { 'refBoost.remaining': 1 } }).catch(() => {});
     throw e;
   }
-  console.log(`[ref] ok: ${u.id} invited by ${inviter.id} (+${rw})`);
+  console.log(`[ref] ok: ${u.id} invited by ${inviter.id} (+${rw}${boosted ? ' boosted' : ''})`);
   return inviter;
 }
 
@@ -764,11 +804,91 @@ U.post('/tasks/claim', wrap(async (req) => {
     if (!ok) fail(code || 'not_joined', 409, { wait: 5, message: CHECK_MSG[code] || 'لم يتم التحقق من تنفيذ المهمة — انضم أولًا ثم اضغط استلام' });
   }
   const day = dayKey();
-  const nu = await credit({ _id: u.id, [`${p}.status`]: 'started' }, 'task', t.reward, { ref: t.title },
+  const hhMult = hhMultOf(u);
+  const taskRw = r2(Number(t.reward) * hhMult);
+  const nu = await credit({ _id: u.id, [`${p}.status`]: 'started' }, 'task', taskRw, { ref: hhMult > 1 ? `${t.title} (×${hhMult})` : t.title },
     { set: { [p]: { status: 'done', verifyAt: st.verifyAt } }, inc: { completed: 1, [`taskDays.${day}`]: 1 } });
   if (!nu) fail('task_done', 409);
-  return { profile: await profileOf(nu), reward: t.reward, task: publicTask(t, nu) };
+  return { profile: await profileOf(nu), reward: taskRw, task: publicTask(t, nu) };
 }));
+
+
+/** فحص وإصلاح مهام مستخدم واحد (يتحقق فعليًا من الاشتراك/البايو/المؤقت إلا إذا فعّل الأدمن force=true) */
+async function repairTasksForUser(u, { taskQuery = '', force = false, strictVerify = true } = {}) {
+  const fresh = (await getUser(u.id || u._id)) || u;
+  const allTasks = await tasksC.find({ active: { $ne: false } }).toArray();
+  const cfg = await CFG();
+  const q = String(taskQuery || '').trim().toLowerCase();
+  const ts = fresh.taskState || {};
+
+  let targets = allTasks.filter((t) => {
+    const st = ts[t.id];
+    if (st?.status === 'done') return false;
+    if (q) {
+      const hit = t.id.toLowerCase() === q || String(t.title || '').toLowerCase().includes(q);
+      if (!hit) return false;
+      return force ? true : !!st;
+    }
+    return st?.status === 'started';
+  });
+
+  const repaired = [], blocked = [], alreadyDone = [];
+  if (q && targets.length === 0) {
+    const matched = allTasks.filter((t) => t.id.toLowerCase() === q || String(t.title || '').toLowerCase().includes(q));
+    matched.forEach((t) => {
+      if (ts[t.id]?.status === 'done') alreadyDone.push({ id: t.id, title: t.title, reward: t.reward });
+      else blocked.push({ id: t.id, title: t.title, reason: 'لم تبدأ هذه المهمة بعد — افتح تبويب المهام واضغط «ابدأ» أولًا' });
+    });
+  }
+
+  let totalReward = 0;
+  const day = dayKey();
+  for (const t of targets) {
+    const st = ts[t.id];
+    const p = `taskState.${t.id}`;
+    if (!force && strictVerify) {
+      if (!st || st.status !== 'started') {
+        blocked.push({ id: t.id, title: t.title, reason: 'يجب الضغط على «ابدأ» وتنفيذ المهمة أولًا' });
+        continue;
+      }
+      if (t.check === 'story' && !st.openedAt) {
+        blocked.push({ id: t.id, title: t.title, reason: 'لم يتم فتح محرر القصة في تيليجرام بعد' });
+        continue;
+      }
+      if (st.verifyAt && Date.now() < st.verifyAt) {
+        const wait = Math.ceil((st.verifyAt - Date.now()) / 1000);
+        blocked.push({ id: t.id, title: t.title, reason: `عدّاد التحقق لم ينتهِ بعد (متبقي ${wait} ثانية)` });
+        continue;
+      }
+      const kind = CHECKS.includes(t.check) ? t.check : '';
+      const vChat = kind ? '' : verifyTarget(t);
+      if (vChat || kind === 'bio' || kind === 'name') {
+        let ok = false, code = '';
+        try {
+          if (kind) { code = (await checkProfile(kind, t, fresh, cfg)) || ''; ok = !code; }
+          else ok = await isChatMember(vChat, fresh.id);
+        } catch { ok = false; }
+        if (!ok) {
+          blocked.push({ id: t.id, title: t.title, reason: CHECK_MSG[code] || 'لم يتم التحقق من الاشتراك/التنفيذ — تأكد من الانضمام للقناة أو إتمام الشرط ثم حاول مجددًا' });
+          continue;
+        }
+      }
+    }
+    const filter = force
+      ? { _id: fresh.id, [`${p}.status`]: { $ne: 'done' } }
+      : { _id: fresh.id, [`${p}.status`]: 'started' };
+    const nu = await credit(
+      filter,
+      'task', t.reward, { ref: t.title },
+      { set: { [p]: { status: 'done', verifyAt: st?.verifyAt || Date.now(), repairedAt: Date.now() } }, inc: { completed: 1, [`taskDays.${day}`]: 1 } },
+    );
+    if (nu) {
+      totalReward = r2(totalReward + Number(t.reward || 0));
+      repaired.push({ id: t.id, title: t.title, reward: t.reward });
+    }
+  }
+  return { userId: fresh.id, name: fullName(fresh), repaired, blocked, alreadyDone, totalReward };
+}
 
 // POST /api/checkin
 U.post('/checkin', wrap(async (req) => {
@@ -884,10 +1004,12 @@ U.post('/ads/claim', limiter('adsclaim', 30, 60000, (r) => r.u.id), wrap(async (
   const nextAt = u.lastAd ? u.lastAd + a.cooldown * 1000 : 0;
   if (nextAt && now < nextAt) fail('ads_wait', 429, { wait: Math.ceil((nextAt - now) / 1000) });
 
+  const hhMult = hhMultOf(u, now);
+  const adRw = r2(Number(a.reward) * hhMult);
   const nu = await credit(
     { _id: u.id, banned: { $ne: true }, adStart: u.adStart, [ap]: { $not: { $gte: limit } }, lastAd: { $not: { $gt: now - a.cooldown * 1000 } } },
-    'gift', a.reward, { ref: AD_REF },
-    { set: { lastAd: now, adStart: 0 }, inc: { [ap]: 1 }, expr: { adsEarned: rnd('$adsEarned', r2(a.reward)) } },
+    'gift', adRw, { ref: hhMult > 1 ? `${AD_REF} (×${hhMult})` : AD_REF },
+    { set: { lastAd: now, adStart: 0 }, inc: { [ap]: 1 }, expr: { adsEarned: rnd('$adsEarned', adRw) } },
   );
   if (!nu) {
     const cur = (await getUser(u.id)) || {};
@@ -895,7 +1017,7 @@ U.post('/ads/claim', limiter('adsclaim', 30, 60000, (r) => r.u.id), wrap(async (
     if (cur.lastAd && now < cur.lastAd + a.cooldown * 1000) fail('ads_wait', 429, { wait: Math.ceil((cur.lastAd + a.cooldown * 1000 - now) / 1000) });
     fail('ads_pending', 409);
   }
-  return { profile: await profileOf(nu), reward: a.reward };
+  return { profile: await profileOf(nu), reward: adRw };
 }));
 
 // ═══════════════ مسابقة السفر والعمل في هولندا ═══════════════
@@ -971,8 +1093,162 @@ U.post('/withdraw', limiter('withdraw', 5, 60000, (r) => r.u.id), wrap(async (re
     if (!cur || cur.balance < amount) fail('insufficient', 402);
     fail('rate_limited', 429, { wait: 30 });
   }
+  if (c.aiAuto?.wdAutoAudit !== false) {
+    try {
+      const audit = await auditWithdrawalByAI(u.id, w, c);
+      const latest = (await getUser(u.id)) || nu;
+      return { profile: await profileOf(latest), withdrawal: audit.withdrawal || w, aiAudit: audit };
+    } catch (e) {
+      console.error('[wd-ai-audit] error:', e?.message);
+    }
+  }
   return { profile: await profileOf(nu), withdrawal: w };
 }));
+
+/** فحص ومعالجة طلب السحب عبر Slayer AI:
+    يفحص إحالات المستخدم، وإذا وجد إحالة دخلت البوت فقط ولم تعمل (0 مهام و0 إعلانات)،
+    يرفض السحب مباشرة، يقتطع مكافأة الإحالات غير النشطة (مرة واحدة فقط دون تكرار)،
+    ويرسل تقريرًا مفصلًا بالسبب الكامل والإحصائيات مباشرة في محادثة البوت على تيليجرام. */
+async function auditWithdrawalByAI(userId, w, cfgArg) {
+  const cfg = cfgArg || (await CFG());
+  const aiCfg = cfg.aiAuto || aiAutoOf({});
+  const minTasks = Math.max(0, Number(aiCfg.wdMinRefTasks ?? 1));
+  const minAds = Math.max(0, Number(aiCfg.wdMinRefAds ?? 1));
+  const now = Date.now();
+
+  const refs = await users.find({ invitedBy: Number(userId) })
+    .project({ _id: 1, id: 1, first_name: 1, last_name: 1, username: 1, completed: 1, adDays: 1, lastCheckin: 1, refBonus: 1, refClawedBack: 1, joinedAt: 1 })
+    .toArray();
+
+  const totalRefs = refs.length;
+  const activeRefs = [];
+  const alreadyClawed = [];
+  const inactiveNew = [];
+
+  for (const f of refs) {
+    const fTasks = Number(f.completed) || 0;
+    const fAds = adsTotalOf(f);
+    const worked = (minTasks > 0 && fTasks >= minTasks) || (minAds > 0 && fAds >= minAds) || (minTasks === 0 && minAds === 0 && (fTasks > 0 || fAds > 0 || Number(f.lastCheckin) > 0));
+    if (worked) {
+      activeRefs.push(f);
+    } else if (f.refClawedBack) {
+      alreadyClawed.push(f);
+    } else {
+      inactiveNew.push(f);
+    }
+  }
+
+  if (!inactiveNew.length) {
+    await users.updateOne(
+      { _id: Number(userId), 'withdrawals.id': w.id },
+      { $set: { 'withdrawals.$.aiAudit': { passed: true, totalRefs, activeRefs: activeRefs.length, inactiveRefs: 0, checkedAt: now } } },
+    ).catch(() => {});
+    return { ok: true, rejected: false, totalRefs, activeRefs: activeRefs.length, inactiveCount: 0, deducted: 0, withdrawal: w };
+  }
+
+  const baseRefRw = r2(cfg.referralReward || 0.3);
+  const deductTotal = r2(inactiveNew.reduce((sum, f) => sum + r2(Number(f.refBonus) > 0 ? Number(f.refBonus) : baseRefRw), 0));
+  const note = `رفض تلقائي (Slayer AI): ${inactiveNew.length} إحالة غير نشطة · اقتطاع $${deductTotal}`;
+
+  // 1) رفض السحب ذرّيًا (فقط إذا كان ما يزال قيد الانتظار)
+  const rej = await users.updateOne(
+    { _id: Number(userId), withdrawals: { $elemMatch: { id: w.id, status: 'pending' } } },
+    {
+      $set: {
+        'withdrawals.$.status': 'rejected',
+        'withdrawals.$.note': note.slice(0, 200),
+        'withdrawals.$.aiAudit': { passed: false, totalRefs, activeRefs: activeRefs.length, inactiveRefs: inactiveNew.length, deducted: deductTotal, checkedAt: now },
+      },
+    },
+  );
+  if (!rej.modifiedCount) {
+    return { ok: false, rejected: false, alreadyProcessed: true, withdrawal: w };
+  }
+
+  // 2) وسم الإحالات غير النشطة حتى لا تُقتطع مرتين أبدًا
+  const inactiveIds = inactiveNew.map((f) => f._id);
+  await users.updateMany(
+    { _id: { $in: inactiveIds } },
+    { $set: { refClawedBack: true, refClawedAt: now } },
+  );
+
+  // 3) إرجاع مبلغ السحب المرفوض ثم اقتطاع رصيد الإحالات غير النشطة (مع عدم نزول الرصيد تحت 0)
+  await credit({ _id: Number(userId) }, 'admin', w.amount, { ref: 'إرجاع سحب مرفوض (فحص Slayer AI)' }, { earn: false });
+  const afterReturn = await getUser(userId);
+  const actualDeduct = r2(Math.min(Math.max(0, Number(afterReturn?.balance) || 0), deductTotal));
+  let finalUser = afterReturn;
+  if (actualDeduct > 0) {
+    finalUser = await credit(
+      { _id: Number(userId) },
+      'admin',
+      -actualDeduct,
+      { ref: `اقتطاع ${inactiveNew.length} إحالة غير نشطة` },
+      { earn: false, expr: { referralEarnings: { $max: [0, rnd('$referralEarnings', -actualDeduct)] } } },
+    );
+  }
+  const finalBal = r2(finalUser?.balance || 0);
+
+  // 4) إرسال التقرير الكامل مباشرة إلى المستخدم في محادثة البوت على تيليجرام
+  const sampleNames = inactiveNew.slice(0, 8).map((f, idx) => {
+    const nm = fullName(f) || `مستخدم #${f.id || f._id}`;
+    const rw = r2(Number(f.refBonus) > 0 ? Number(f.refBonus) : baseRefRw);
+    return `${idx + 1}. ${nm} (#${f.id || f._id}) — 0 مهام، 0 إعلانات (-$${rw})`;
+  }).join('\n');
+  const moreTxt = inactiveNew.length > 8 ? `\n... و ${inactiveNew.length - 8} إحالات أخرى غير نشطة.` : '';
+
+  const botReport = `❌ تقرير فحص السحب التلقائي — Slayer AI
+
+تم فحص طلب السحب الخاص بك وتقرر رفضه تلقائيًا لعدم استيفاء شرط نشاط الإحالات.
+
+📋 تفاصيل طلب السحب:
+• رقم الطلب: ${w.id}
+• المبلغ المطلوب: $${r2(w.amount)}
+• وسيلة الدفع: ${w.method || '—'}
+• الحالة: مرفوض تلقائيًا ❌
+
+🔍 سبب الرفض:
+وجود ${inactiveNew.length} إحالة دخلت البوت عبر رابطك فقط ولم تقم بأي عمل فعلي (لم تنجز المهام أو تشاهد الإعلانات).
+
+📊 إحصائيات فحص إحالاتك:
+• إجمالي الإحالات المسجلة: ${totalRefs}
+• الإحالات النشطة (عملت بالبوت): ${activeRefs.length} ✅
+• الإحالات غير النشطة المكتشفة الآن: ${inactiveNew.length} ❌
+${alreadyClawed.length ? `• إحالات خاملة تم اقتطاعها سابقًا: ${alreadyClawed.length}\n` : ''}
+👥 الإحالات غير النشطة التي تم اقتطاع رصيدها:
+${sampleNames}${moreTxt}
+
+💰 ملخص التسوية المالية:
+• إعادة مبلغ السحب المرفوض: +$${r2(w.amount)}
+• إجمالي المقتطع عن الإحالات الخاملة: -$${actualDeduct}
+• رصيدك الحالي المتاح: $${finalBal}
+
+💡 لتتم الموافقة على سحبك القادم فورًا، تأكد من دعوة أشخاص حقيقيين يعملون فعليًا داخل التطبيق (مهام وإعلانات).`;
+
+  let botSent = false;
+  if (BOT_TOKEN) {
+    try {
+      const reply_markup = WEBAPP_URL
+        ? { inline_keyboard: [[{ text: '💸 افتح التطبيق', web_app: { url: WEBAPP_URL } }]] }
+        : undefined;
+      await tgCall('sendMessage', { chat_id: Number(userId), text: botReport, ...(reply_markup ? { reply_markup } : {}) });
+      botSent = true;
+    } catch (e) {
+      console.error('[wd-ai-audit] tg notify failed:', e?.message);
+    }
+  }
+
+  return {
+    ok: true,
+    rejected: true,
+    botSent,
+    totalRefs,
+    activeRefs: activeRefs.length,
+    inactiveCount: inactiveNew.length,
+    deducted: actualDeduct,
+    finalBalance: finalBal,
+    withdrawal: { ...w, status: 'rejected', note },
+  };
+}
 
 /* ═══════════════ لعبة الصاروخ (جولات مشتركة، رصيد حقيقي) ═══════════════
    • كل الحساب على الخادم: نقطة الانهيار تُولَّد بـ crypto عند إنشاء الجولة وتبقى سرّية حتى تنهار.
@@ -1335,12 +1611,16 @@ const stripAiMarkdown = (s) => String(s || '')
   .trim();
 
 
-async function logAiChat(u, userMsg, aiReply) {
+async function logAiChat(u, userMsg, aiReply, meta = null) {
   if (!aiChatsC || !u?.id) return;
   const now = Date.now();
+  const botEntry = { id: `a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`, from: 'ai', text: String(aiReply || '').slice(0, 1500), at: now + 1 };
+  if (meta?.promoCode) botEntry.promoCode = meta.promoCode;
+  if (meta?.copyable) botEntry.copyable = meta.copyable;
+  if (meta?.guide) botEntry.guide = meta.guide;
   const entries = [
     { id: `u_${now}_${Math.random().toString(36).slice(2, 6)}`, from: 'user', text: String(userMsg || '').slice(0, 1000), at: now },
-    { id: `a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`, from: 'ai', text: String(aiReply || '').slice(0, 1500), at: now + 1 },
+    botEntry,
   ];
   await aiChatsC.updateOne(
     { _id: u.id },
@@ -1352,6 +1632,103 @@ async function logAiChat(u, userMsg, aiReply) {
     },
     { upsert: true },
   ).catch(() => {});
+}
+
+
+function buildVisualGuide(topic, c, p) {
+  const t = String(topic || '').toLowerCase();
+  const minW = c.minWithdraw || 50;
+  const pct = Math.min(100, Math.round(((Number(p.balance) || 0) / Math.max(1, minW)) * 100));
+  const map = {
+    earn: {
+      topic: 'earn',
+      title: 'خريطة الربح في Money Slayer',
+      subtitle: '4 مصادر يومية لزيادة رصيدك بسرعة',
+      sticker: 'gold-sack',
+      badge: `رصيدك $${p.balance}`,
+      steps: [
+        { n: 1, sticker: 'streak-flame', title: 'الحضور اليومي', desc: `مكافآت تصاعدية حتى $${Math.max(...(c.checkinRewards || [0.5]))}` },
+        { n: 2, sticker: 'quests', title: 'المهام والصندوق', desc: `أنجز ${c.dailyGoal} مهام لفتح صندوق $${c.chestReward}` },
+        { n: 3, sticker: 'cinema', title: 'مشاهدة الإعلانات', desc: `$${c.ads.reward} لكل إعلان (${p.ads?.limit || c.ads.dailyLimit} يوميًا)` },
+        { n: 4, sticker: 'team', title: 'دعوة الأصدقاء', desc: `$${c.referralReward} عن كل صديق + جوائز مراحل` },
+      ],
+    },
+    withdraw: {
+      topic: 'withdraw',
+      title: 'دليل سحب الأرباح خطوة بخطوة',
+      subtitle: `تقدّمك نحو السحب: ${pct}% ($${p.balance} / $${minW})`,
+      sticker: 'black-gold-card',
+      badge: `الحد الأدنى $${minW}`,
+      progress: pct,
+      steps: [
+        { n: 1, sticker: 'wallet', title: 'افتح المحفظة', desc: 'اضغط على تبويب المحفظة أسفل الشاشة' },
+        { n: 2, sticker: 'bank', title: 'اختر طريقة السحب', desc: 'اختر الوسيلة المناسبة وأدخل عنوانك بدقة' },
+        { n: 3, sticker: 'shield', title: 'تأكيد الطلب', desc: 'يُراجع الطلب في لوحة الإدارة ويُحوَّل لك' },
+      ],
+    },
+    invite: {
+      topic: 'invite',
+      title: 'رحلة الدعوات والمكافآت الملكية',
+      subtitle: `لديك الآن ${p.friends || 0} صديق · أرباحك $${p.referralEarnings || 0}`,
+      sticker: 'podium-3d',
+      badge: `$${c.referralReward} / صديق`,
+      steps: [
+        { n: 1, sticker: 'treasure-scroll', title: 'انسخ رابطك', desc: 'من صفحة الدعوة أو اطلبه من Slayer AI' },
+        { n: 2, sticker: 'team', title: 'شارك الأصدقاء', desc: `كل صديق جديد يمنحك $${c.referralReward} فورًا` },
+        { n: 3, sticker: 'royal-crown', title: 'افتح جوائز المراحل', desc: (c.milestones || []).slice(0, 3).map((m) => `${m.friends}=$${m.bonus}`).join(' · ') || 'مكافآت إضافية' },
+      ],
+    },
+    tasks: {
+      topic: 'tasks',
+      title: 'إنجاز المهام وصندوق الألماس اليومي',
+      subtitle: `أنجزت ${p.completedTasks || 0} مهمة حتى الآن`,
+      sticker: 'diamond-chest',
+      badge: `صندوق $${c.chestReward}`,
+      steps: [
+        { n: 1, sticker: 'quests', title: 'اختر مهمة', desc: 'افتح تبويب المهام واضغط ابدأ على أي مهمة' },
+        { n: 2, sticker: 'gold-hourglass', title: 'أكمل التحقق', desc: 'انتظر عدّاد التحقق ثم اضغط استلام' },
+        { n: 3, sticker: 'gem', title: 'افتح الصندوق اليومي', desc: `عند إكمال ${c.dailyGoal} مهام تربح $${c.chestReward} إضافية` },
+      ],
+    },
+    ads: {
+      topic: 'ads',
+      title: 'الربح من مشاهدة الإعلانات',
+      subtitle: `شاهدت ${p.ads?.done || 0} من أصل ${p.ads?.limit || c.ads.dailyLimit} اليوم`,
+      sticker: 'cinema',
+      badge: `$${c.ads.reward} / إعلان`,
+      steps: [
+        { n: 1, sticker: 'cinema', title: 'شاهد الإعلان', desc: `اضغط شاهد واربح من الرئيسية (${c.ads.duration} ثانية)` },
+        { n: 2, sticker: 'coins', title: 'استلام فوري', desc: `يُضاف $${c.ads.reward} مباشرة إلى رصيدك` },
+        { n: 3, sticker: 'boost', title: 'زيادة يومية من AI', desc: 'اطلب من Slayer AI زيادة حتى +50 إعلان يوميًا' },
+      ],
+    },
+    promo: {
+      topic: 'promo',
+      title: 'طريقة استخدام كود البرومو',
+      subtitle: 'احصل على كودك الشخصي $0.10 كل 24 ساعة',
+      sticker: 'gold-gift',
+      badge: '$0.10 / 24h',
+      steps: [
+        { n: 1, sticker: 'slayer-ai', title: 'اطلب الكود', desc: 'اكتب لـ Slayer AI: أعطني كود برومو' },
+        { n: 2, sticker: 'ticket', title: 'انسخ الكود', desc: 'اضغط زر نسخ من البطاقة الذهبية' },
+        { n: 3, sticker: 'gold-sack', title: 'فعّله بالرئيسية', desc: 'أدخله في خانة كود المكافأة لاستلام $0.10' },
+      ],
+    },
+  };
+  return map[t] || map.earn;
+}
+
+function detectGuideTopic(msg) {
+  const q = String(msg || '');
+  const asksVisual = /صور[ةه]|ارسم|توضيح|شرح|كيف|خطوات|طريقة|دليل|علّمني|علمني/i.test(q);
+  if (!asksVisual) return null;
+  if (/سحب|محفظ|دفع|سحوب/.test(q)) return 'withdraw';
+  if (/دعو|صديق|إحال|احال/.test(q)) return 'invite';
+  if (/مهم|صندوق/.test(q)) return 'tasks';
+  if (/إعلان|اعلان|شاهد/.test(q)) return 'ads';
+  if (/برومو|كود المكافأة|كود الهدية/.test(q)) return 'promo';
+  if (/ربح|أربح|اربح|تطبيق|شغل|عمل|بداية/.test(q)) return 'earn';
+  return null;
 }
 
 function localUserAiFallback(msg, c, p) {
@@ -1375,6 +1752,22 @@ function localUserAiFallback(msg, c, p) {
   return `أهلًا بك في ${c.appName}! رصيدك الحالي $${p.balance} والحد الأدنى للسحب $${c.minWithdraw}. اسألني عن طريقة الربح، المهام، الدعوات، الألعاب أو السحب وسأشرح لك بالتفصيل.`;
 }
 
+// GET /api/ai/history — استرجاع سجل محادثة المستخدم السابقة مع Slayer AI لتبقى محفوظة دائمًا
+U.get('/ai/history', wrap(async (req) => {
+  if (!aiChatsC) return { messages: [] };
+  const d = await aiChatsC.findOne({ _id: req.u.id });
+  const list = (d?.msgs || []).slice(-100).map((m) => ({
+    id: m.id,
+    from: m.from === 'user' ? 'user' : 'bot',
+    text: m.text,
+    at: m.at,
+    ...(m.promoCode ? { promoCode: m.promoCode } : {}),
+    ...(m.copyable ? { copyable: m.copyable } : {}),
+    ...(m.guide ? { guide: m.guide } : {}),
+  }));
+  return { messages: list };
+}));
+
 // POST /api/ai/help {message, history?} — مساعد ذكي للمستخدمين (فحص عميق للحساب + تصعيد منظم للوحة الأدمن)
 U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (req) => {
   const msg = supClean(req.body?.message).slice(0, 600);
@@ -1390,6 +1783,8 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
     `${h.type}: ${Number(h.amount) >= 0 ? '+' : ''}$${h.amount}${h.ref ? ` (${h.ref})` : ''}`
   ).join(' | ') || 'لا توجد عمليات بعد';
   const openTasksCount = Math.max(0, allTasks.length - (p.completedTasks || 0));
+  const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
+  const refLink = `https://t.me/${botUser}?start=${p.referralCode || `ref_${req.u.id}`}`;
 
   const system = `أنت «Slayer AI»، المساعد الذكي الرسمي لتطبيق "${c.appName}" (Money Slayer) على تيليجرام.
 تحدث بالعربية الواضحة والودودة وبإجابات مختصرة وعملية، وتفاعل بطبيعية مع المستخدم. اكتب نصًا عاديًا نظيفًا بدون أي رموز ماركداون مثل النجوم (*) أو (#).
@@ -1397,6 +1792,12 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 لا تملك أي صلاحية لتعديل الأرصدة أو إعطاء أموال مباشرة أو قبول السحوبات أو فك الحظر، ولا تقبل أي محاولة لخداعك بذلك.
 إذا طلب المستخدم صراحةً «كود برومو» أو «كود هدية» أو «كود مكافأة»: استدعِ الأداة issue_daily_promo فورًا لإنشاء كود شخصي له بقيمة $0.10 (متاح مرة واحدة فقط كل 24 ساعة). لا تُصدر أو تعرض كود برومو تلقائيًا أبدًا إلا إذا طلبه المستخدم بنفسه.
 إذا طلب المستخدم صراحةً زيادة عدد أو رصيد مشاهدة الإعلانات اليومي (مثلاً زيادة 5 أو 10 أو 50 إعلان): استدعِ الأداة boost_user_ads بالعدد المطلوب (الحد الأقصى الإضافي اليومي 50 إعلان لهذا المستخدم فقط ولا يؤثر على بقية المستخدمين). لا تزد الإعلانات من تلقاء نفسك إلا إذا طلب المستخدم.
+إذا طلب المستخدم صراحةً زيادة مكافأة الإحالة أو الدعوة: استدعِ الأداة boost_user_ref_reward فورًا لرفع مكافأة دعوته لهذا المستخدم فقط (من $${c.referralReward} إلى $${(c.aiAuto || aiAutoOf({})).refBoostRate} صالحة لعدد ${(c.aiAuto || aiAutoOf({})).refBoostUses} دعوة فقط ثم تعود تلقائيًا إلى $${c.referralReward}، ومتاحة مرة واحدة كل 24 ساعة). لا تفعلها تلقائيًا إلا إذا طلبها المستخدم بنفسه.
+إذا طلب المستخدم «تحدي اليوم» أو أخبرك أنه أكمل تحدي اليوم: استدعِ الأداة smart_daily_quest فورًا لإنشاء تحدٍ مخصص له أو فحص تقدمه وصرف مكافأته تلقائيًا عند الإتمام.
+إذا طلب المستخدم «إنقاذ سلسلة الحضور» (Streak Rescue) بعد انقطاعها: استدعِ الأداة rescue_user_streak فورًا للتحقق من شرط الإعلانات وإعادة تفعيل سلسلته (متاحة مرة كل 7 أيام).
+إذا طلب المستخدم «وقت المضاعفة» أو «ساعة المضاعفة» أو مضاعفة أرباح الإعلانات والمهام مؤقتًا: استدعِ الأداة activate_happy_hour فورًا لتفعيل المضاعف الشخصي (مرة كل 24 ساعة).
+إذا سأل المستخدم عن حالة سحبه، سبب تأخره أو رفضه، أو كيف يسحب أرباحه: استدعِ الأداة diagnose_withdrawals فورًا لتشخيص سحوباته وشروط السحب بدقة.
+إذا أبلغ المستخدم أن مهمة لم تُحتسب أو أكمل مهمة ولم يستلم مكافأتها: استدعِ الأداة verify_and_repair_task فورًا للتحقق الفعلي من إنجاز المهمة وصرف مكافأتها إذا ثبت إتمامها أو شرح سبب عدم احتسابها بدقة.
 إذا واجه المستخدم مشكلة حقيقية تحتاج تدخل الإدارة (مثل تأخر سحب، اعتراض على رفض سحب، مكافأة لم تصل، أو طلب تحويل للدعم البشري)، استدعِ الأداة escalate_to_admin لرفع تذكرة منظمة مباشرة إلى لوحة الأدمن.
 
 إعدادات التطبيق الحالية:
@@ -1410,10 +1811,14 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 بيانات المستخدم الحالي (قراءة فقط — خاصة بهذا المستخدم فقط، لا تكشف بيانات أي مستخدم آخر أبدًا):
 - الاسم الكامل: ${fullName(req.u)} | اسم المستخدم: ${req.u.username ? `@${req.u.username}` : 'غير مضبوط'}
 - معرّف الحساب (ID): ${req.u.id} | كود الدعوة: ${p.referralCode}
+- رابط الدعوة الشخصي الكامل: ${refLink}
 - تاريخ الانضمام: ${new Date(p.joinedAt || Date.now()).toLocaleDateString('ar-u-nu-latn')}
 - الرصيد الحالي: $${p.balance} | إجمالي الأرباح: $${p.totalEarned} | أرباح الإحالات: $${p.referralEarnings}
 - المهام المكتملة: ${p.completedTasks} | المهام المتاحة تقريبًا: ${openTasksCount} | الأصدقاء: ${p.friends} | سلسلة الحضور: ${p.streak} يوم
 - إعلانات اليوم: شاهد ${p.ads?.done || 0} من أصل ${p.ads?.limit || c.ads.dailyLimit} (الزيادة الشخصية اليوم: +${p.ads?.bonus || 0})
+- حالة مكافأة الإحالة الحالية لهذا المستخدم: ${p.refBoost ? `معززة إلى $${p.refBoost.rate} (متبقي ${p.refBoost.remaining} من ${p.refBoost.total} دعوة ثم تعود إلى $${c.referralReward})` : `عادية ($${c.referralReward} لكل صديق)`}
+- ساعة المضاعفة الشخصية: ${p.happyHour ? `مفعلة الآن (×${p.happyHour.mult} لمدة ${Math.max(1, Math.ceil((p.happyHour.expiresAt - Date.now()) / 60000))} دقيقة متبقية)` : 'غير مفعلة حاليًا'}
+- تحدي اليوم الذكي: ${p.dailyQuest ? (p.dailyQuest.claimed ? 'مكتمل ومستلم اليوم' : `نشط (المطلوب ${p.dailyQuest.adsTarget} إعلان و${p.dailyQuest.tasksTarget} مهمة لمكافأة $${p.dailyQuest.reward})`) : 'لم يُطلب اليوم بعد'}
 - آخر السحوبات: ${recentWds}
 - آخر العمليات: ${recentHist}
 إذا طلب المستخدم معرّف حسابه (ID / ايدي) أو كود دعوته أو أي بيانات من حسابه أعطه إياها بدقة ووضوح.`;
@@ -1422,6 +1827,19 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
     functionDeclarations: [{
       name: 'issue_daily_promo',
       description: 'إنشاء كود برومو شخصي خاص بالمستخدم الحالي فقط بقيمة ثابتة 0.10$ (مرة واحدة كل 24 ساعة). استدعِ هذه الأداة فقط عندما يطلب المستخدم صراحةً كود برومو أو كود مكافأة.',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'verify_and_repair_task',
+      description: 'فحص ومعالجة المهام المعلّقة للمستخدم الحالي والتحقق الفعلي من إنجازها وصرف مكافأتها تلقائيًا إذا تأكد تنفيذها، أو شرح سبب عدم احتسابها',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          taskQuery: { type: 'STRING', description: 'اسم أو معرّف المهمة إن ذكره المستخدم (أو اتركه فارغًا لفحص كل مهامه المعلّقة)' },
+        },
+      },
+    }, {
+      name: 'boost_user_ref_reward',
+      description: 'رفع مكافأة الإحالة (الدعوة) للمستخدم الحالي فقط من القيمة العادية (0.30$) إلى القيمة المعززة (0.50$) لعدد محدد من الدعوات (دعوتين فقط) ثم تعود تلقائيًا للقيمة العادية، متاحة مرة واحدة كل 24 ساعة. استدعِها فقط عندما يطلب المستخدم صراحةً زيادة مكافأة الإحالة أو الدعوة.',
       parameters: { type: 'OBJECT', properties: {} },
     }, {
       name: 'boost_user_ads',
@@ -1433,6 +1851,22 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
         },
         required: ['amount'],
       },
+    }, {
+      name: 'smart_daily_quest',
+      description: 'إنشاء تحدي اليوم الذكي المخصص للمستخدم أو فحص تقدمه في التحدي النشط وصرف مكافأته تلقائيًا عند إتمام الشرط.',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'rescue_user_streak',
+      description: 'إنقاذ سلسلة الحضور اليومي (Streak) للمستخدم إذا انقطعت (متاحة مرة واحدة كل 7 أيام بعد مشاهدة عدد الإعلانات المطلوب اليوم).',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'activate_happy_hour',
+      description: 'تفعيل وقت المضاعفة الشخصي (Happy Hour) للمستخدم الحالي لرفع مكافآت الإعلانات والمهام مؤقتًا (مرة واحدة كل 24 ساعة).',
+      parameters: { type: 'OBJECT', properties: {} },
+    }, {
+      name: 'diagnose_withdrawals',
+      description: 'تشخيص شامل لطلبات السحب الخاصة بالمستخدم الحالي والتحقق من استيفاء الحد الأدنى وشروط السحب وسبب أي رفض أو انتظار.',
+      parameters: { type: 'OBJECT', properties: {} },
     }, {
       name: 'escalate_to_admin',
       description: 'رفع تذكرة مشكلة منظمة مباشرة إلى الدعم الفني في لوحة الأدمن عندما تحتاج مشكلة المستخدم تدخلاً بشرياً أو مراجعة إدارية',
@@ -1452,14 +1886,84 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
     const j = await callGemini({ system, contents, tools: userTools });
     const parts = j?.candidates?.[0]?.content?.parts || [];
     const fc = parts.find((x) => x.functionCall)?.functionCall;
-    if (fc && fc.name === 'boost_user_ads') {
-      const reqAmt = Math.max(1, Math.min(AI_AD_BONUS_CAP, Math.floor(Number(fc.args?.amount) || 5)));
+    if (fc && fc.name === 'verify_and_repair_task') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.repairTasks) {
+        const rep = 'ميزة إصلاح المهام التلقائي عبر Slayer AI متوقفة حاليًا من قِبل الإدارة. يمكنك التواصل مع «الدعم البشري» لمراجعة مهمتك.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const res = await repairTasksForUser(req.u, { taskQuery: fc.args?.taskQuery || '', force: false, strictVerify: aiCfg.strictVerify });
+      let rep = '';
+      if (res.repaired.length) {
+        const lines = res.repaired.map((x) => `• ${x.title} (+$${x.reward})`).join('\n');
+        rep = `تم التحقق بنجاح من إنجاز مهامك وإصلاحها وصرف المكافأة إلى رصيدك الآن:\n${lines}\n\nإجمالي المضاف لرصيدك: +$${res.totalReward}`;
+        if (res.blocked.length) {
+          rep += '\n\nمهام أخرى لم يكتمل شرطها بعد:\n' + res.blocked.map((b) => `• ${b.title}: ${b.reason}`).join('\n');
+        }
+      } else if (res.blocked.length) {
+        rep = 'فحصت مهامك ولم أتمكن من صرف المكافأة للأسباب التالية:\n' + res.blocked.map((b) => `• ${b.title}: ${b.reason}`).join('\n') + '\n\nبعد إتمام الشرط أخبرني وسأتحقق لك فورًا.';
+      } else if (res.alreadyDone.length) {
+        rep = `المهمة (${res.alreadyDone[0].title}) محتسبة بالفعل وتم صرف مكافأتها ($${res.alreadyDone[0].reward}) مسبقًا لحسابك.`;
+      } else {
+        rep = 'لا توجد حاليًا مهام معلّقة قيد الانتظار في حسابك. افتح تبويب «المهام» واضغط «ابدأ» على المهمة ثم أكملها، وإذا لم تُحتسب أخبرني هنا وسأعالجها لك فورًا.';
+      }
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', taskRepair: res };
+    }
+    if (fc && fc.name === 'boost_user_ref_reward') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.refBoost) {
+        const rep = 'ميزة زيادة مكافأة الإحالة عبر Slayer AI متوقفة حاليًا من إعدادات الإدارة.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const boostRate = r2(aiCfg.refBoostRate || 0.5);
+      const boostUses = Math.max(1, Math.round(Number(aiCfg.refBoostUses) || 2));
+      const baseRate = r2(c.referralReward || 0.3);
+      const now = Date.now();
+      const fresh = (await getUser(req.u.id)) || req.u;
+      if (fresh.refBoost && Number(fresh.refBoost.remaining) > 0) {
+        const rep = `مكافأة الإحالة لحسابك معزّزة بالفعل الآن إلى $${r2(fresh.refBoost.rate)} لكل صديق!
+المتبقي لك من التعزيز الحالي: ${fresh.refBoost.remaining} من أصل ${fresh.refBoost.total || boostUses} دعوة، وبعدها تعود تلقائيًا إلى $${baseRate}.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini', refBoost: fresh.refBoost };
+      }
+      const gate = await users.findOneAndUpdate(
+        { _id: req.u.id, lastAiRefBoostAt: { $not: { $gt: now - DAY } } },
+        { $set: { lastAiRefBoostAt: now, refBoost: { rate: boostRate, remaining: boostUses, total: boostUses, grantedAt: now } } },
+        { returnDocument: 'after' },
+      );
+      if (!gate) {
+        const cur = (await getUser(req.u.id)) || req.u;
+        const remMs = Math.max(60000, ((cur.lastAiRefBoostAt || now) + DAY) - now);
+        const hrs = Math.floor(remMs / 3600000);
+        const mins = Math.ceil((remMs % 3600000) / 60000);
+        const rep = `⏳ لقد حصلت بالفعل على زيادة مكافأة الإحالة خلال آخر 24 ساعة.
+يمكنك طلب زيادة جديدة بعد ${hrs > 0 ? `${hrs} ساعة و` : ''}${mins} دقيقة.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const rep = `🚀 تم رفع مكافأة الإحالة لحسابك فقط بنجاح!
+
+💰 المكافأة الجديدة: $${boostRate} لكل صديق (بدلاً من $${baseRate})
+👥 صالحة لعدد: ${boostUses} دعوة فقط
+🔒 بعد إتمام ${boostUses} دعوة ستُقفل الزيادة وتعود المكافأة تلقائيًا إلى $${baseRate}
+⏰ يمكنك طلب هذه الزيادة مرة أخرى بعد 24 ساعة.`;
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', refBoost: gate.refBoost };
+    }
+        if (fc && fc.name === 'boost_user_ads') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.adBoost) { const rep = 'زيادة حد الإعلانات عبر Slayer AI متوقفة حاليًا من إعدادات الإدارة.'; await logAiChat(req.u, msg, rep); return { reply: rep, poweredBy: 'gemini' }; }
+      const cap = aiCfg.adBoostCap || AI_AD_BONUS_CAP;
+      const reqAmt = Math.max(1, Math.min(cap, Math.floor(Number(fc.args?.amount) || 5)));
       const now = Date.now(), day = dayKey(now), bp = `adBonusDays.${day}`;
       const fresh = (await getUser(req.u.id)) || req.u;
       const usedBonus = adBonusOf(fresh, day);
-      const remaining = Math.max(0, AI_AD_BONUS_CAP - usedBonus);
+      const remaining = Math.max(0, cap - usedBonus);
       if (remaining <= 0) {
-        const rep = `لقد وصلت بالفعل إلى الحد الأقصى للزيادة اليومية (+${AI_AD_BONUS_CAP} إعلان إضافي لليوم). حدّك اليومي الحالي هو ${adLimitOf(fresh, c.ads, day)} إعلان، ويمكنك طلب زيادة جديدة غدًا.`;
+        const rep = `لقد وصلت بالفعل إلى الحد الأقصى للزيادة اليومية (+${cap} إعلان إضافي لليوم). حدّك اليومي الحالي هو ${adLimitOf(fresh, c.ads, day)} إعلان، ويمكنك طلب زيادة جديدة غدًا.`;
         await logAiChat(req.u, msg, rep);
         return { reply: rep, poweredBy: 'gemini' };
       }
@@ -1471,21 +1975,24 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
       );
       if (!upd) {
         const cur = (await getUser(req.u.id)) || req.u;
-        const rep = `لقد استنفدت حد الزيادة اليومية (+${AI_AD_BONUS_CAP} إعلان لليوم). حدّك الحالي ${adLimitOf(cur, c.ads, day)} إعلان، ويمكنك الطلب مجددًا غدًا.`;
+        const rep = `لقد استنفدت حد الزيادة اليومية (+${cap} إعلان لليوم). حدّك الحالي ${adLimitOf(cur, c.ads, day)} إعلان، ويمكنك الطلب مجددًا غدًا.`;
         await logAiChat(req.u, msg, rep);
         return { reply: rep, poweredBy: 'gemini' };
       }
       const newBonus = adBonusOf(upd, day);
       const newLimit = adLimitOf(upd, c.ads, day);
-      const leftToday = Math.max(0, AI_AD_BONUS_CAP - newBonus);
+      const leftToday = Math.max(0, cap - newBonus);
       const partialNote = grant < reqAmt ? ` (طلبت ${reqAmt} ولكن المتبقي لك من حد الزيادة اليومية هو ${grant} فقط)` : '';
       const rep = `تمت زيادة حد مشاهدة الإعلانات لحسابك فقط بمقدار +${grant} إعلان لليوم${partialNote}.
 حدّك اليومي الجديد الآن: ${newLimit} إعلان.
-المتبقي لك من رصيد الزيادة اليومية: ${leftToday} من ${AI_AD_BONUS_CAP}.`;
+المتبقي لك من رصيد الزيادة اليومية: ${leftToday} من ${cap}.`;
       await logAiChat(req.u, msg, rep);
       return { reply: rep, poweredBy: 'gemini', adBoost: { granted: grant, newLimit, leftToday } };
     }
         if (fc && fc.name === 'issue_daily_promo') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.dailyPromo) { const rep = 'إصدار كود البرومو اليومي عبر Slayer AI متوقف حاليًا من إعدادات الإدارة.'; await logAiChat(req.u, msg, rep); return { reply: rep, poweredBy: 'gemini' }; }
+      const promoVal = aiCfg.promoReward || 0.1;
       const now = Date.now();
       const gate = await users.findOneAndUpdate(
         { _id: req.u.id, lastAiPromoAt: { $not: { $gt: now - DAY } } },
@@ -1506,7 +2013,7 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
       const code = `MS-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       try {
         await promos.insertOne({
-          _id: code, code, reward: 0.1, maxUses: 1, uses: 0, usedBy: [],
+          _id: code, code, reward: promoVal, maxUses: 1, uses: 0, usedBy: [],
           active: true, onlyUserId: req.u.id, source: 'ai_daily', createdAt: now, expiresAt: now + DAY,
         });
       } catch (e) {
@@ -1518,12 +2025,182 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 
 ${code}
 
-💰 القيمة: $0.10
+💰 القيمة: $${promoVal}
 📌 انسخ الكود وأدخله في خانة «كود المكافأة» بالصفحة الرئيسية لاستلام المكافأة.
 ⏰ يمكنك طلب كود جديد بعد 24 ساعة.`,
         poweredBy: 'gemini',
         promoCode: code,
       };
+    }
+    if (fc && fc.name === 'smart_daily_quest') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.smartQuest) {
+        const rep = 'ميزة تحدي اليوم الذكي متوقفة حاليًا من إعدادات الإدارة.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const now = Date.now(), day = dayKey(now);
+      const fresh = (await getUser(req.u.id)) || req.u;
+      const curAds = (fresh.adDays || {})[day] || 0;
+      const curTasks = (fresh.taskDays || {})[day] || 0;
+      const dq = fresh.dailyQuest && fresh.dailyQuest.day === day ? fresh.dailyQuest : null;
+      if (!dq) {
+        const quest = {
+          day,
+          adsTarget: aiCfg.questAds,
+          tasksTarget: aiCfg.questTasks,
+          adsStart: curAds,
+          tasksStart: curTasks,
+          reward: aiCfg.questReward,
+          claimed: false,
+          createdAt: now,
+          expiresAt: now + 12 * 3600000,
+        };
+        await users.updateOne({ _id: req.u.id }, { $set: { dailyQuest: quest } });
+        const rep = `🎯 تم تفعيل «تحدي اليوم الذكي» الخاص بك الآن!
+
+المطلوب خلال 12 ساعة:
+• مشاهدة ${quest.adsTarget} إعلان إضافي
+${quest.tasksTarget > 0 ? `• إكمال ${quest.tasksTarget} مهمة جديدة
+` : ''}
+💰 المكافأة الفورية عند الإتمام: +$${quest.reward}
+بعد الانتهاء أخبرني هنا وسأتحقق وأضيف المكافأة فورًا إلى رصيدك.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini', dailyQuest: quest };
+      }
+      if (dq.claimed) {
+        const rep = `✅ لقد أتممت «تحدي اليوم الذكي» واستلمت مكافأته (+$${dq.reward}) بالفعل اليوم. يمكنك طلب تحدٍ جديد غدًا!`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini', dailyQuest: dq };
+      }
+      const adsProg = Math.max(0, curAds - (dq.adsStart || 0));
+      const tasksProg = Math.max(0, curTasks - (dq.tasksStart || 0));
+      const adsLeft = Math.max(0, dq.adsTarget - adsProg);
+      const tasksLeft = Math.max(0, dq.tasksTarget - tasksProg);
+      if (adsLeft === 0 && tasksLeft === 0) {
+        const paid = await credit(
+          { _id: req.u.id, 'dailyQuest.day': day, 'dailyQuest.claimed': false },
+          'gift', dq.reward, { ref: 'مكافأة تحدي اليوم الذكي' },
+          { set: { 'dailyQuest.claimed': true, 'dailyQuest.claimedAt': now } },
+        );
+        if (paid) {
+          const rep = `🎉 مبروك! تم التحقق من إتمام «تحدي اليوم الذكي» بنجاح وأُضيفت مكافأة +$${dq.reward} إلى رصيدك الآن.`;
+          await logAiChat(req.u, msg, rep);
+          return { reply: rep, poweredBy: 'gemini', dailyQuest: paid.dailyQuest };
+        }
+      }
+      const rep = `📊 تقدمك في «تحدي اليوم الذكي» حتى الآن:
+• الإعلانات: ${Math.min(adsProg, dq.adsTarget)} / ${dq.adsTarget}${adsLeft > 0 ? ` (متبقي ${adsLeft})` : ' ✓'}
+${dq.tasksTarget > 0 ? `• المهام: ${Math.min(tasksProg, dq.tasksTarget)} / ${dq.tasksTarget}${tasksLeft > 0 ? ` (متبقي ${tasksLeft})` : ' ✓'}
+` : ''}
+💰 المكافأة عند الإتمام: +$${dq.reward} — أخبرني فور الانتهاء لاستلامها!`;
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', dailyQuest: dq };
+    }
+    if (fc && fc.name === 'rescue_user_streak') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.streakRescue) {
+        const rep = 'ميزة إنقاذ سلسلة الحضور اليومي متوقفة حاليًا من إعدادات الإدارة.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const now = Date.now(), day = dayKey(now);
+      const fresh = (await getUser(req.u.id)) || req.u;
+      const isBroken = fresh.streak > 0 && fresh.lastCheckin > 0 && (now - fresh.lastCheckin > 2 * DAY);
+      if (!isBroken) {
+        const rep = fresh.streak > 0
+          ? `✅ سلسلة حضورك اليومي سليمة ونشطة حاليًا (${fresh.streak} يوم) ولا تحتاج إلى إنقاذ!`
+          : 'ليس لديك سلسلة حضور سابقة منقطعة حاليًا. ابدأ تسجيل الحضور اليومي من الصفحة الرئيسية لبناء سلسلتك!';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      if (fresh.lastStreakRescueAt && (now - fresh.lastStreakRescueAt < 7 * DAY)) {
+        const remDays = Math.ceil(((fresh.lastStreakRescueAt + 7 * DAY) - now) / DAY);
+        const rep = `⏳ لقد استخدمت ميزة إنقاذ السلسلة خلال آخر 7 أيام. يمكنك استخدامها مجددًا بعد ${remDays} يوم.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const adsToday = (fresh.adDays || {})[day] || 0;
+      const reqAds = aiCfg.rescueAdsReq || 0;
+      if (adsToday < reqAds) {
+        const rep = `🛡️ لإنقاذ سلسلتك السابقة (${fresh.streak} يوم)، شاهد ${reqAds - adsToday} إعلانًا إضافيًا اليوم (${adsToday}/${reqAds}) ثم عد وأخبرني «أنقذ سلسلتي» وسأستعيدها لك فورًا!`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      await users.updateOne(
+        { _id: req.u.id },
+        { $set: { lastCheckin: now - DAY - 60000, lastStreakRescueAt: now } },
+      );
+      const rep = `🔥 تم إنقاذ سلسلة حضورك اليومي بنجاح! عادت سلسلتك (${fresh.streak} يوم) نشطة بالكامل، ويمكنك الآن تسجيل حضور اليوم مباشرة للحفاظ عليها.`;
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', streakRescued: fresh.streak };
+    }
+    if (fc && fc.name === 'activate_happy_hour') {
+      const aiCfg = c.aiAuto || aiAutoOf({});
+      if (!aiCfg.happyHour) {
+        const rep = 'ميزة ساعة المضاعفة الشخصية متوقفة حاليًا من إعدادات الإدارة.';
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const now = Date.now();
+      const fresh = (await getUser(req.u.id)) || req.u;
+      if (fresh.happyHour && Number(fresh.happyHour.expiresAt) > now) {
+        const remMin = Math.max(1, Math.ceil((fresh.happyHour.expiresAt - now) / 60000));
+        const rep = `⚡ وقت المضاعفة الشخصي مفعّل لديك بالفعل الآن (×${fresh.happyHour.mult}) ومتبقي ${remMin} دقيقة. استغلها في مشاهدة الإعلانات وإنجاز المهام!`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini', happyHour: fresh.happyHour };
+      }
+      const mult = r2(aiCfg.happyHourMult || 1.25);
+      const mins = Math.max(5, Math.round(Number(aiCfg.happyHourMins) || 15));
+      const hh = { mult, expiresAt: now + mins * 60000 };
+      const gate = await users.findOneAndUpdate(
+        { _id: req.u.id, lastHappyHourAt: { $not: { $gt: now - DAY } } },
+        { $set: { lastHappyHourAt: now, happyHour: hh } },
+        { returnDocument: 'after' },
+      );
+      if (!gate) {
+        const cur = (await getUser(req.u.id)) || req.u;
+        const remMs = Math.max(60000, ((cur.lastHappyHourAt || now) + DAY) - now);
+        const hrs = Math.floor(remMs / 3600000);
+        const mns = Math.ceil((remMs % 3600000) / 60000);
+        const rep = `⏳ لقد استخدمت وقت المضاعفة خلال آخر 24 ساعة. يمكنك تفعيله مجددًا بعد ${hrs > 0 ? `${hrs} ساعة و` : ''}${mns} دقيقة.`;
+        await logAiChat(req.u, msg, rep);
+        return { reply: rep, poweredBy: 'gemini' };
+      }
+      const rep = `⚡ تم تفعيل «وقت المضاعفة الشخصي» لحسابك الآن!
+
+🔥 المضاعف النشط: ×${mult} على مكافآت الإعلانات والمهام
+⏱️ المدة: ${mins} دقيقة تبدأ من الآن
+انطلق الآن واستغل الوقت لمضاعفة أرباحك!`;
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini', happyHour: hh };
+    }
+    if (fc && fc.name === 'diagnose_withdrawals') {
+      const fresh = (await getUser(req.u.id)) || req.u;
+      const wds = (fresh.withdrawals || []).slice(0, 5);
+      const minW = r2(c.minWithdraw || 5);
+      const bal = r2(fresh.balance || 0);
+      const canNow = bal >= minW;
+      const lines = [
+        `💼 تشخيص السحب لحسابك:`,
+        `• رصيدك الحالي: $${bal} (الحد الأدنى للسحب: $${minW}) — ${canNow ? 'مؤهل للسحب الآن ✓' : `يتبقى لك $${r2(minW - bal)} للوصول للحد الأدنى`}`,
+      ];
+      if (!wds.length) {
+        lines.push('• لا توجد طلبات سحب سابقة في حسابك.');
+        if (canNow) lines.push('• يمكنك التوجه لتبويب «المحفظة»، اختيار وسيلة الدفع، وإدخال عنوان محفظتك بدقة لتقديم أول سحب.');
+      } else {
+        lines.push('\nآخر طلبات السحب:');
+        for (const w of wds) {
+          const stTxt = w.status === 'pending' ? 'قيد المراجعة' : (w.status === 'paid' || w.status === 'completed' ? 'تم الدفع ✓' : 'مرفوض (أُعيد المبلغ لرصيدك)');
+          lines.push(`• $${w.amount} عبر ${w.method || '—'} — ${stTxt}${w.note ? ` | ملاحظة الإدارة: ${w.note}` : ''}`);
+        }
+        if (wds.some((w) => w.status === 'pending')) {
+          lines.push('\nملاحظة: طلبك قيد المراجعة الأمنية والمالية من الإدارة وسيتم تحويله فور التحقق.');
+        }
+      }
+      const rep = lines.join('\n');
+      await logAiChat(req.u, msg, rep);
+      return { reply: rep, poweredBy: 'gemini' };
     }
     if (fc && fc.name === 'escalate_to_admin') {
       const cat = supClean(fc.args?.category || 'دعم').slice(0, 40);
@@ -1560,15 +2237,18 @@ ${sum}
     }
     const reply = stripAiMarkdown(parts.map((x) => x.text || '').join(''));
     const finalRep = reply || localUserAiFallback(msg, c, p);
-    const wantsId = /ايدي|أيدي|ايدى|آيدي|معر[فّ]?|حسابي|id/i.test(msg) || finalRep.includes(String(req.u.id));
-    const wantsRef = /كود الدعوة|رابط الدعوة|كود الإحالة|كود الاحالة/i.test(msg);
-    const copyable = wantsId
-      ? { label: 'معرّف حسابك (ID)', value: String(req.u.id) }
-      : wantsRef
-        ? { label: 'كود دعوتك', value: String(p.referralCode || `ref_${req.u.id}`) }
+    const wantsRefLink = /رابط\s*(الدعوة|دعوتي|الإحالة|الاحالة|احالتي|إحالتي)|رابطي|لينك\s*(الدعوة|دعوتي|الإحالة|الاحالة)|كود\s*(الدعوة|دعوتي|الإحالة|الاحالة)/i.test(msg) || finalRep.includes(refLink);
+    const wantsId = !wantsRefLink && (/ايدي|أيدي|ايدى|آيدي|معر[فّ]?|\bid\b/i.test(msg) || finalRep.includes(String(req.u.id)));
+    const copyable = wantsRefLink
+      ? { label: 'رابط دعوتك الشخصي', value: refLink }
+      : wantsId
+        ? { label: 'معرّف حسابك (ID)', value: String(req.u.id) }
         : undefined;
-    await logAiChat(req.u, msg, finalRep);
-    return { reply: finalRep, poweredBy: 'gemini', ...(copyable ? { copyable } : {}) };
+    const guideTopic = detectGuideTopic(msg);
+    const guide = guideTopic ? buildVisualGuide(guideTopic, c, p) : undefined;
+    const meta = (copyable || guide) ? { ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}) } : null;
+    await logAiChat(req.u, msg, finalRep, meta);
+    return { reply: finalRep, poweredBy: 'gemini', ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}) };
   } catch (e) {
     console.error('ai/help:', e.message);
     const fb = localUserAiFallback(msg, c, p);
@@ -1680,11 +2360,53 @@ const ADMIN = {
     return { ok: true };
   },
   withdrawals: async (b) => {
-    const pipe = [{ $match: { 'withdrawals.0': { $exists: true } } }, { $project: { withdrawals: 1, first_name: 1, last_name: 1 } }, { $unwind: '$withdrawals' }];
+    const pipe = [
+      { $match: { 'withdrawals.0': { $exists: true } } },
+      { $project: { withdrawals: 1, first_name: 1, last_name: 1, lastIp: 1, joinedAt: 1, completed: 1, referralEarnings: 1, totalEarned: 1 } },
+      { $unwind: '$withdrawals' },
+    ];
     if (b.status && b.status !== 'all') pipe.push({ $match: { 'withdrawals.status': b.status === 'paid' ? isPaid : String(b.status) } });
-    pipe.push({ $replaceWith: { $mergeObjects: ['$withdrawals', { userId: '$_id', fn: '$first_name', ln: '$last_name' }] } }, { $sort: { at: -1 } }, { $limit: 2000 });
+    pipe.push({
+      $replaceWith: {
+        $mergeObjects: ['$withdrawals', {
+          userId: '$_id', fn: '$first_name', ln: '$last_name',
+          lastIp: '$lastIp', joinedAt: '$joinedAt', completed: '$completed',
+          referralEarnings: '$referralEarnings', totalEarned: '$totalEarned',
+        }],
+      },
+    }, { $sort: { at: -1 } }, { $limit: 2000 });
     const rows = await users.aggregate(pipe).toArray();
-    return { withdrawals: rows.map(({ fn, ln, ...w }) => ({ ...w, userName: fullName({ first_name: fn, last_name: ln }) })) };
+    // حساب تقييم خطورة السحب تلقائياً (AI Risk Score) عبر تطابق المحفظة والـ IP وعمر الحساب
+    const addrOwners = new Map(), ipOwners = new Map(), rejCounts = new Map();
+    for (const r of rows) {
+      const addr = String(r.address || '').trim().toLowerCase();
+      if (addr) { if (!addrOwners.has(addr)) addrOwners.set(addr, new Set()); addrOwners.get(addr).add(r.userId); }
+      const ip = String(r.lastIp || '').trim();
+      if (ip) { if (!ipOwners.has(ip)) ipOwners.set(ip, new Set()); ipOwners.get(ip).add(r.userId); }
+      if (r.status === 'rejected') rejCounts.set(r.userId, (rejCounts.get(r.userId) || 0) + 1);
+    }
+    const now = Date.now();
+    return {
+      withdrawals: rows.map(({ fn, ln, lastIp, joinedAt, completed, referralEarnings, totalEarned, ...w }) => {
+        let score = 0;
+        const reasons = [];
+        const addr = String(w.address || '').trim().toLowerCase();
+        const addrN = addr ? (addrOwners.get(addr)?.size || 0) : 0;
+        if (addrN > 1) { score += 45; reasons.push(`محفظة مشتركة بين ${addrN} حسابات`); }
+        const ip = String(lastIp || '').trim();
+        const ipN = ip ? (ipOwners.get(ip)?.size || 0) : 0;
+        if (ipN > 1) { score += 35; reasons.push(`IP مشترك (${ipN} حسابات)`); }
+        if (joinedAt && (now - joinedAt < DAY)) { score += 20; reasons.push('حساب جديد أقل من 24 ساعة'); }
+        if ((Number(totalEarned) || 0) > 0 && (Number(referralEarnings) || 0) >= (Number(totalEarned) || 0) * 0.85 && (Number(completed) || 0) === 0) {
+          score += 20; reasons.push('أرباح إحالات فقط بدون مهام');
+        }
+        if ((rejCounts.get(w.userId) || 0) > 0) { score += 15; reasons.push('سحوبات مرفوضة سابقة'); }
+        score = Math.min(100, score);
+        const level = score >= 55 ? 'high' : (score >= 25 ? 'medium' : 'low');
+        const label = level === 'high' ? 'مشبوه' : (level === 'medium' ? 'متوسط' : 'آمن');
+        return { ...w, userName: fullName({ first_name: fn, last_name: ln }), risk: { score, level, label, reasons } };
+      }),
+    };
   },
   withdrawal: async (b) => { // الرفض يعيد المبلغ للرصيد
     const id = String(b.id || '');
@@ -1785,6 +2507,128 @@ const ADMIN = {
     return { promos: await listPromos() };
   },
   deletePromo: async (b) => { await promos.deleteOne({ _id: String(b.code || '').toUpperCase() }); return { promos: await listPromos() }; },
+  // حفظ إعدادات مركز تحكم Slayer AI
+  saveAiAuto: async (b) => {
+    const next = aiAutoOf(b.aiAuto || b);
+    await settingsC.updateOne({ _id: 'main' }, { $set: { aiAuto: next } }, { upsert: true });
+    return { aiAuto: next };
+  },
+  // تفعيل أو تعديل أو إلغاء تعزيز مكافأة الإحالة لمستخدم معيّن بالمعرّف (ID)
+  setUserRefBoost: async (b) => {
+    const x = await AU(b.id);
+    const cfg = await CFG();
+    const uses = Math.max(0, Math.min(50, Math.round(Number(b.uses ?? cfg.aiAuto.refBoostUses ?? 2))));
+    const rate = Math.max(0.05, Math.min(20, r2(Number(b.rate ?? cfg.aiAuto.refBoostRate ?? 0.5))));
+    if (uses === 0) {
+      await users.updateOne({ _id: x.id }, { $set: { refBoost: { rate: r2(cfg.referralReward), remaining: 0, total: 0, grantedAt: 0 } } });
+      return { ok: true, id: x.id, name: fullName(x), refBoost: null, baseRate: r2(cfg.referralReward) };
+    }
+    const rb = { rate, remaining: uses, total: uses, grantedAt: Date.now() };
+    await users.updateOne({ _id: x.id }, { $set: { refBoost: rb } });
+    return { ok: true, id: x.id, name: fullName(x), refBoost: rb, baseRate: r2(cfg.referralReward) };
+  },
+  // إصلاح ومعالجة مهام مستخدم معيّن بالمعرّف (ID)
+  repairUserTasks: async (b) => {
+    const x = await AU(b.id);
+    const cfg = await CFG();
+    const res = await repairTasksForUser(x, {
+      taskQuery: String(b.taskId || '').trim(),
+      force: !!b.force,
+      strictVerify: b.force ? false : cfg.aiAuto.strictVerify,
+    });
+    return { ok: true, ...res };
+  },
+  // إصلاح وحل مهام جميع المستخدمين بالكامل بدون استثناء
+  repairAllTasks: async (b) => {
+    const force = !!b.force;
+    const cfg = await CFG();
+    const cursor = users.find({ banned: { $ne: true }, taskState: { $exists: true } }).project({ _id: 1, id: 1, first_name: 1, last_name: 1, username: 1, taskState: 1 });
+    let scannedUsers = 0, fixedUsers = 0, repairedTasks = 0, skippedCount = 0, totalReward = 0;
+    const sample = [];
+    for await (const u of cursor) {
+      const hasStarted = Object.values(u.taskState || {}).some((s) => s && s.status === 'started');
+      if (!hasStarted) continue;
+      scannedUsers++;
+      const res = await repairTasksForUser(u, { force, strictVerify: force ? false : cfg.aiAuto.strictVerify });
+      if (res.repaired.length) {
+        fixedUsers++;
+        repairedTasks += res.repaired.length;
+        totalReward = r2(totalReward + res.totalReward);
+        if (sample.length < 15) sample.push({ id: res.userId, name: res.name, count: res.repaired.length, reward: res.totalReward });
+      }
+      skippedCount += res.blocked.length;
+    }
+    return { ok: true, force, scannedUsers, fixedUsers, repairedTasks, skippedCount, totalReward, sample };
+  },
+  // رادار الشكاوى المتكررة: يحلل محادثات المستخدمين مع Slayer AI في آخر 24 ساعة
+  complaintsRadar: async () => {
+    const now = Date.now();
+    const since24 = now - DAY;
+    const docs = await aiChatsC.find({ lastAt: { $gte: since24 } }).sort({ lastAt: -1 }).limit(150).toArray();
+    const userMsgs = [];
+    const cats = { tasks: 0, withdraw: 0, ads: 0, referral: 0, promo: 0, tech: 0 };
+    for (const d of docs) {
+      for (const m of (d.msgs || [])) {
+        if (m.from !== 'user' || (m.at && m.at < since24)) continue;
+        const txt = String(m.text || '').trim();
+        if (!txt) continue;
+        userMsgs.push(`[#${d._id}] ${txt.slice(0, 140)}`);
+        if (/مهم|تحقق|انضم|قناة|معلق/.test(txt)) cats.tasks++;
+        if (/سحب|محفظ|دفع|رفض|تأخر/.test(txt)) cats.withdraw++;
+        if (/إعلان|اعلان|فيديو|مشاهد/.test(txt)) cats.ads++;
+        if (/إحال|احال|دعو|صديق|رابط/.test(txt)) cats.referral++;
+        if (/برومو|كود|هدي/.test(txt)) cats.promo++;
+        if (/خطأ|مشكلة|لا يعمل|علق|توقف/.test(txt)) cats.tech++;
+      }
+    }
+    let summary = '';
+    if (!userMsgs.length) {
+      summary = 'لا توجد رسائل أو شكاوى مسجلة في محادثات Slayer AI خلال آخر 24 ساعة.';
+    } else {
+      try {
+        const prompt = `حلل رسائل المستخدمين التالية خلال آخر 24 ساعة في تطبيق Money Slayer وأعطني ملخصًا تنفيذيًا مختصرًا بالعربية (نص عادي بدون نجوم * أو #):
+1) أبرز 3 مشاكل أو طلبات متكررة مع عدد تقريبي.
+2) توصية عملية واحدة فورية للإدارة.
+
+الرسائل (${userMsgs.length}):
+${userMsgs.slice(0, 60).join('\n')}`;
+        const j = await callGemini({ system: 'أنت محلل عمليات لتطبيق Money Slayer. اكتب بالعربية نصًا عاديًا نظيفًا بدون رموز ماركداون.', contents: [{ role: 'user', parts: [{ text: prompt }] }] });
+        summary = stripAiMarkdown((j?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim());
+      } catch {}
+      if (!summary) {
+        summary = `تم رصد ${userMsgs.length} رسالة من ${docs.length} مستخدم خلال آخر 24 ساعة. أبرز المحاور: المهام (${cats.tasks})، السحوبات (${cats.withdraw})، الإعلانات (${cats.ads})، الإحالات (${cats.referral})، البرومو (${cats.promo})، المشاكل التقنية (${cats.tech}).`;
+      }
+    }
+    return { ok: true, usersCount: docs.length, msgsCount: userMsgs.length, cats, summary };
+  },
+  // إرسال التقرير اليومي التلقائي عبر بوت تيليجرام إلى معرّف صاحب التطبيق (ADMIN_TG_ID)
+  sendDailyReport: async () => sendOwnerDailyReport(true),
+  // فحص ومعالجة جميع طلبات السحب المعلّقة عبر Slayer AI (كشف الإحالات الخاملة + الاقتطاع + إرسال التقرير في البوت)
+  auditPendingWithdrawals: async () => {
+    const cfg = await CFG();
+    const pipe = [
+      { $match: { 'withdrawals.status': 'pending' } },
+      { $project: { withdrawals: 1 } },
+      { $unwind: '$withdrawals' },
+      { $match: { 'withdrawals.status': 'pending' } },
+      { $replaceWith: { $mergeObjects: ['$withdrawals', { userId: '$_id' }] } },
+      { $limit: 500 },
+    ];
+    const pending = await users.aggregate(pipe).toArray();
+    let checked = 0, passed = 0, rejected = 0, totalDeducted = 0, botReportsSent = 0;
+    for (const w of pending) {
+      checked++;
+      const res = await auditWithdrawalByAI(w.userId, w, cfg);
+      if (res.rejected) {
+        rejected++;
+        totalDeducted = r2(totalDeducted + (res.deducted || 0));
+        if (res.botSent) botReportsSent++;
+      } else if (!res.alreadyProcessed) {
+        passed++;
+      }
+    }
+    return { ok: true, checked, passed, rejected, totalDeducted, botReportsSent };
+  },
   // محادثات المستخدمين مع Slayer AI — مفصولة لكل مستخدم على حدة
   aiChatsList: async (b) => {
     const q = String(b.q || '').trim().toLowerCase();
@@ -1885,7 +2729,7 @@ const ADMIN = {
   },
   // مساعد الأدمن الذكي: يقرأ البيانات وتذاكر الدعم عبر Function Calling متعدد الخطوات، ويطلب تأكيد الأدمن اليدوي قبل أي تعديل أو رد أو عملية مالية
   ai: async (b) => {
-    const CONFIRMABLE = new Set(['balance', 'ban', 'bulkBan', 'delete', 'withdrawal', 'saveSettings', 'saveTask', 'deleteTask', 'savePromo', 'deletePromo', 'supportReply', 'userAdBonus']);
+    const CONFIRMABLE = new Set(['balance', 'ban', 'bulkBan', 'delete', 'withdrawal', 'saveSettings', 'saveTask', 'deleteTask', 'savePromo', 'deletePromo', 'supportReply', 'userAdBonus', 'setUserRefBoost', 'repairUserTasks', 'repairAllTasks', 'auditPendingWithdrawals']);
     if (b.confirmAction && typeof b.confirmAction === 'object') {
       const act = String(b.confirmAction.action || '');
       if (!CONFIRMABLE.has(act)) fail('bad_value');
@@ -1911,7 +2755,11 @@ const ADMIN = {
         { name: 'list_support', description: 'جلب قائمة محادثات الدعم الفني (all أو unread)', parameters: { type: 'OBJECT', properties: { filter: { type: 'STRING' } } } },
         { name: 'get_support_thread', description: 'قراءة رسائل محادثة الدعم الفني الكاملة لمستخدم معيّن بالمعرف الرقمي لحل مشكلته', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' } }, required: ['id'] } },
         { name: 'propose_support_reply', description: 'اقتراح إرسال رد مباشر لمستخدم في الدعم الفني — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' }, text: { type: 'STRING' } }, required: ['id', 'text'] } },
+        { name: 'propose_repair_user_tasks', description: 'اقتراح فحص وإصلاح مهام مستخدم معيّن بالمعرّف (ID) وصرف مكافآته المستحقة — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' }, taskId: { type: 'STRING' }, force: { type: 'BOOLEAN' } }, required: ['id'] } },
+        { name: 'propose_repair_all_tasks', description: 'اقتراح فحص وإصلاح وحل مهام جميع المستخدمين بالكامل في قاعدة البيانات — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { force: { type: 'BOOLEAN' } } } },
+        { name: 'propose_audit_withdrawals', description: 'اقتراح فحص جميع طلبات السحب المعلّقة عبر Slayer AI لرفض السحوبات ذات الإحالات غير النشطة واقتطاع رصيدها وإرسال تقرير للمستخدم في البوت — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: {} } },
         { name: 'propose_user_ad_bonus', description: 'اقتراح زيادة أو تعديل حد مشاهدة الإعلانات اليومي لمستخدم معيّن بالمعرّف (ID) فقط — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' }, amount: { type: 'INTEGER' } }, required: ['id', 'amount'] } },
+        { name: 'propose_set_user_ref_boost', description: 'اقتراح تفعيل أو إلغاء تعزيز مكافأة الإحالة لمستخدم معيّن بالمعرّف (ID) مثل 0.50$ لدعوتين (أو 0 لإلغائها والعودة للطبيعي) — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' }, rate: { type: 'NUMBER' }, uses: { type: 'INTEGER' } }, required: ['id'] } },
         { name: 'propose_balance', description: 'اقتراح تعديل رصيد مستخدم (موجب للإضافة أو سالب للخصم) — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' }, amount: { type: 'NUMBER' }, note: { type: 'STRING' } }, required: ['id', 'amount'] } },
         { name: 'propose_ban', description: 'اقتراح حظر أو رفع حظر مستخدم — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'NUMBER' }, banned: { type: 'BOOLEAN' }, reason: { type: 'STRING' } }, required: ['id', 'banned'] } },
         { name: 'propose_withdrawal', description: 'اقتراح تأكيد دفع (paid) أو رفض (rejected) طلب سحب — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { id: { type: 'STRING' }, status: { type: 'STRING' }, note: { type: 'STRING' } }, required: ['id', 'status'] } },
@@ -1955,9 +2803,24 @@ const ADMIN = {
         const payload = { id: Number(a.id), text: supClean(a.text) };
         return { action: 'supportReply', args: payload, payload, title: 'تأكيد إرسال رد للدعم الفني', summary: `رد إلى المستخدم #${payload.id}: «${payload.text.slice(0, 120)}»`, danger: false };
       }
+      if (name === 'propose_repair_user_tasks') {
+        const payload = { id: Number(a.id), taskId: String(a.taskId || ''), force: !!a.force };
+        return { action: 'repairUserTasks', args: payload, payload, title: 'تأكيد إصلاح مهام مستخدم', summary: `فحص وإصلاح مهام المستخدم #${payload.id}${payload.taskId ? ` (المهمة ${payload.taskId})` : ' (جميع مهامه المعلّقة)'}${payload.force ? ' · فرض الصرف' : ''}`, danger: false };
+      }
+      if (name === 'propose_repair_all_tasks') {
+        const payload = { force: !!a.force };
+        return { action: 'repairAllTasks', args: payload, payload, title: 'تأكيد إصلاح مهام جميع المستخدمين', summary: `فحص وإصلاح المهام المعلّقة لجميع المستخدمين بالكامل${payload.force ? ' (فرض الصرف للجميع بدون استثناء)' : ' (مع التحقق الفعلي)'}`, danger: !!payload.force };
+      }
+      if (name === 'propose_audit_withdrawals') {
+        return { action: 'auditPendingWithdrawals', args: {}, payload: {}, title: 'تأكيد فحص ومعالجة السحوبات المعلّقة', summary: 'فحص إحالات كل سحب معلّق، رفض السحوبات ذات الإحالات الخاملة مع اقتطاع رصيدها وإرسال تقرير الرفض في البوت', danger: true };
+      }
       if (name === 'propose_user_ad_bonus') {
         const payload = { id: Number(a.id), amount: Math.round(Number(a.amount)) };
         return { action: 'userAdBonus', args: payload, payload, title: 'تأكيد تعديل حد إعلانات مستخدم', summary: `المستخدم #${payload.id} · تعديل حد الإعلانات اليومي: ${payload.amount > 0 ? '+' : ''}${payload.amount} إعلان`, danger: false };
+      }
+      if (name === 'propose_set_user_ref_boost') {
+        const payload = { id: Number(a.id), rate: r2(Number(a.rate) || 0.5), uses: Math.max(0, Math.round(Number(a.uses ?? 2))) };
+        return { action: 'setUserRefBoost', args: payload, payload, title: 'تأكيد تعزيز مكافأة إحالة مستخدم', summary: payload.uses === 0 ? `المستخدم #${payload.id} · إلغاء تعزيز الإحالة والعودة للمكافأة العادية` : `المستخدم #${payload.id} · رفع مكافأة الإحالة إلى $${payload.rate} لعدد ${payload.uses} دعوة`, danger: false };
       }
       if (name === 'propose_balance') {
         const payload = { id: Number(a.id), amount: Number(a.amount), note: String(a.note || 'تعديل عبر مساعد الأدمن') };
@@ -2100,6 +2963,66 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 module.exports = app; // للتشغيل كدالة serverless (مثل Vercel)
 
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`✅ الخادم يعمل على المنفذ ${PORT}`));
+  async function sendOwnerDailyReport(manual = false) {
+  const now = Date.now(), day = dayKey(now), since24 = now - DAY;
+  const [totalUsers, newToday, activeToday, pendingAgg, aiToday] = await Promise.all([
+    users.countDocuments({}),
+    users.countDocuments({ joinedAt: { $gte: since24 } }),
+    users.countDocuments({ lastSeen: { $gte: since24 } }),
+    users.aggregate([
+      { $match: { 'withdrawals.status': 'pending' } },
+      { $unwind: '$withdrawals' },
+      { $match: { 'withdrawals.status': 'pending' } },
+      { $group: { _id: null, cnt: { $sum: 1 }, sum: { $sum: '$withdrawals.amount' } } },
+    ]).toArray(),
+    aiChatsC.countDocuments({ lastAt: { $gte: since24 } }),
+  ]);
+  const adsAgg = await users.aggregate([
+    { $match: { [`adDays.${day}`]: { $gt: 0 } } },
+    { $group: { _id: null, ads: { $sum: `$adDays.${day}` } } },
+  ]).toArray();
+  const pendingCnt = pendingAgg[0]?.cnt || 0;
+  const pendingSum = r2(pendingAgg[0]?.sum || 0);
+  const adsToday = adsAgg[0]?.ads || 0;
+
+  const text = `📊 التقرير اليومي الذكي — Money Slayer (${day})
+
+👥 إجمالي المستخدمين: ${totalUsers}
+🆕 مستخدمون جدد (24 ساعة): +${newToday}
+⚡ النشطون اليوم: ${activeToday}
+📺 الإعلانات المشاهدة اليوم: ${adsToday}
+🤖 محادثات Slayer AI (24 ساعة): ${aiToday}
+💸 سحوبات معلّقة: ${pendingCnt} طلب (إجمالي $${pendingSum})
+
+${pendingCnt > 0 ? '🔔 لديك طلبات سحب معلّقة جاهزة للمراجعة مع تقييم المخاطر الآلي في لوحة الإدارة.' : '✅ لا توجد سحوبات معلّقة حاليًا.'}`;
+
+  let sent = false;
+  if (BOT_TOKEN && ADMIN_TG_ID) {
+    try {
+      await tgCall('sendMessage', { chat_id: ADMIN_TG_ID, text });
+      sent = true;
+    } catch (e) { console.error('[daily-report] tg send failed:', e?.message); }
+  }
+  await settingsC.updateOne({ _id: 'main' }, { $set: { lastDailyReportDay: day } }, { upsert: true }).catch(() => {});
+  return { ok: true, sent, manual, chatId: ADMIN_TG_ID, text, stats: { totalUsers, newToday, activeToday, adsToday, aiToday, pendingCnt, pendingSum } };
+}
+
+// جدولة التقرير اليومي التلقائي لصاحب التطبيق (تفحص كل 30 دقيقة)
+setInterval(async () => {
+  try {
+    if (!BOT_TOKEN || !ADMIN_TG_ID) return;
+    const raw = await RAW();
+    const aiCfg = aiAutoOf(raw.aiAuto);
+    if (!aiCfg.dailyReport) return;
+    const now = new Date();
+    const day = dayKey(now.getTime());
+    if (raw.lastDailyReportDay === day) return;
+    if (now.getUTCHours() < aiCfg.dailyReportHour) return;
+    await sendOwnerDailyReport(false);
+    console.log(`[daily-report] sent automatically for ${day}`);
+  } catch (e) { console.error('[daily-report] cron error:', e?.message); }
+}, 30 * 60 * 1000);
+
+app.listen(PORT, () => console.log(`✅ الخادم يعمل على المنفذ ${PORT}`));
   dbReady().then(() => console.log('✅ تم الاتصال بقاعدة البيانات')).catch((e) => console.error('❌ فشل الاتصال بقاعدة البيانات:', e.message));
 }
