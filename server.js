@@ -397,6 +397,7 @@ const credit = (filter, type, amount, extra = {}, o = {}) => {
 const dailyOf = (u, c) => ({ done: Math.min((u.taskDays || {})[dayKey()] || 0, c.dailyGoal), goal: c.dailyGoal, claimed: u.chestDay === dayKey(), reward: c.chestReward });
 
 async function profileOf(u) {
+  if (u?.mining?.active && Date.now() >= Number(u.mining.endsAt)) { await settleMiningIfReady(u.id).catch(() => {}); u = (await getUser(u.id)) || u; }
   const c = await CFG(), now = Date.now(), day = dayKey();
   const claimedToday = u.lastCheckin && now - u.lastCheckin < DAY;
   const friends = await users.countDocuments({ invitedBy: u.id });
@@ -1889,6 +1890,179 @@ U.post('/ping', limiter('ping', 20, 60000, (req) => req.u.id), wrap(async (req) 
       url: sub.target?.url || CHANNEL_URL || 'https://t.me/moneyslayerchannel',
     },
   };
+}));
+
+// GET /api/rewards/live — أحدث المكافآت الحية الموثقة للمستخدمين (مع إخفاء جزئي للاسم أو المعرّف)
+let _liveRewardsCache = { at: 0, items: [] };
+function maskRewardWho(firstName, uid) {
+  const clean = String(firstName || '').normalize('NFKC').replace(/[^\p{L}\p{N} ]/gu, '').trim();
+  const letters = Array.from(clean.replace(/\s+/g, ''));
+  if (letters.length >= 2) {
+    const keep = letters.length >= 4 ? 3 : 2;
+    return `${letters.slice(0, keep).join('')}***`;
+  }
+  const idStr = String(uid || '');
+  if (idStr.length >= 6) return `#${idStr.slice(0, 3)}***${idStr.slice(-2)}`;
+  if (idStr.length >= 3) return `#${idStr.slice(0, 2)}***`;
+  return 'عضو***';
+}
+
+const REWARD_TYPE_META = {
+  ad: { label: 'مكافأة إعلان', kind: 'ad' },
+  ads: { label: 'مكافأة إعلان', kind: 'ad' },
+  task: { label: 'إنجاز مهمة', kind: 'task' },
+  checkin: { label: 'الحضور اليومي', kind: 'checkin' },
+  referral: { label: 'مكافأة دعوة صديق', kind: 'referral' },
+  milestone: { label: 'جائزة مرحلة الدعوة', kind: 'referral' },
+  promo: { label: 'كود برومو', kind: 'promo' },
+  chest: { label: 'صندوق المكافآت', kind: 'chest' },
+  mystery: { label: 'صندوق الغموض', kind: 'chest' },
+  squad: { label: 'مهمة الفريق', kind: 'task' },
+  treasure: { label: 'كنز الخريطة', kind: 'game' },
+  crash: { label: 'لعبة الصاروخ', kind: 'game' },
+  welcome: { label: 'هدية الترحيب', kind: 'chest' },
+  mining: { label: 'أرباح التعدين (+2%)', kind: 'chest' },
+  bonus: { label: 'مكافأة خاصة', kind: 'chest' },
+};
+
+U.get('/rewards/live', limiter('liverewards', 40, 60000, (req) => req.u.id), wrap(async () => {
+  const now = Date.now();
+  if (_liveRewardsCache.items.length && now - _liveRewardsCache.at < 15000) {
+    return { items: _liveRewardsCache.items, now };
+  }
+  const rows = await users.aggregate([
+    { $match: { banned: { $ne: true }, 'history.0': { $exists: true } } },
+    { $project: { id: 1, first_name: 1, h: { $slice: ['$history', 6] } } },
+    { $unwind: '$h' },
+    { $match: { 'h.amount': { $gt: 0 }, 'h.type': { $nin: ['withdraw', 'withdrawal', 'admin', 'clawback', 'refund'] } } },
+    { $sort: { 'h.at': -1 } },
+    { $limit: 20 },
+  ]).toArray().catch(() => []);
+
+  const items = rows.map((r, idx) => {
+    const t = String(r.h?.type || 'bonus').toLowerCase();
+    const meta = REWARD_TYPE_META[t] || { label: 'مكافأة جديدة', kind: 'chest' };
+    return {
+      id: `${r.id}_${r.h?.at || idx}_${idx}`,
+      who: maskRewardWho(r.first_name, r.id),
+      label: meta.label,
+      kind: meta.kind,
+      amount: r2(Number(r.h?.amount) || 0),
+      at: Number(r.h?.at) || now,
+    };
+  }).filter((x) => x.amount > 0);
+
+  _liveRewardsCache = { at: now, items };
+  return { items, now };
+}));
+
+/* ═══════════════ نظام التعدين 24 ساعة (+2% يومياً) ═══════════════ */
+const MINING_MIN_BAL = 5;
+const MINING_ADS_REQ = 30;
+const MINING_RATE = 0.02;
+const MINING_DURATION_MS = 24 * 3600000;
+
+async function settleMiningIfReady(uid) {
+  const now = Date.now();
+  const prev = await users.findOneAndUpdate(
+    { _id: Number(uid), 'mining.active': true, 'mining.endsAt': { $lte: now } },
+    { $set: { 'mining.active': false, 'mining.lastCompletedAt': now, 'mining.storyDone': false, 'mining.shareDone': false } },
+    { returnDocument: 'before' },
+  );
+  if (!prev || !prev.mining || !prev.mining.active) return null;
+  const principal = r2(Number(prev.mining.principal) || 0);
+  const profit = r2(Number(prev.mining.profit) || r2(principal * MINING_RATE));
+  const totalReturn = r2(principal + profit);
+  if (totalReturn > 0) {
+    const entry = { type: 'mining', amount: profit, ref: `أرباح التعدين (24 ساعة · +2% على $${principal.toFixed(2)})`, at: now };
+    await users.updateOne(
+      { _id: Number(uid) },
+      [
+        {
+          $set: {
+            balance: rnd('$balance', totalReturn),
+            totalEarned: rnd('$totalEarned', profit),
+            history: { $slice: [{ $concatArrays: [[entry], { $ifNull: ['$history', []] }] }, 250] },
+          },
+        },
+      ],
+    );
+    logUserActivity(uid, { type: 'mining', title: 'اكتمال دورة التعدين (24 ساعة)', detail: `إعادة $${principal.toFixed(2)} + ربح $${profit.toFixed(2)}`, amount: profit, at: now }).catch(() => {});
+  }
+  return { principal, profit, totalReturn };
+}
+
+function buildMiningState(u, settled = null) {
+  const m = u.mining || {};
+  return {
+    active: !!m.active,
+    principal: r2(Number(m.principal) || 0),
+    profit: r2(Number(m.profit) || 0),
+    rate: MINING_RATE,
+    startedAt: Number(m.startedAt) || 0,
+    endsAt: Number(m.endsAt) || 0,
+    storyDone: !!m.storyDone,
+    shareDone: !!m.shareDone,
+    adsTotal: adsTotalOf(u),
+    adsRequired: MINING_ADS_REQ,
+    minBalance: MINING_MIN_BAL,
+    balance: r2(Number(u.balance) || 0),
+    serverNow: Date.now(),
+    ...(settled ? { settledNow: true, settledPrincipal: settled.principal, settledProfit: settled.profit, settledTotal: settled.totalReturn } : {}),
+  };
+}
+
+U.get('/mining/state', limiter('miningstate', 60, 60000, (req) => req.u.id), wrap(async (req) => {
+  const settled = await settleMiningIfReady(req.u.id);
+  const u = (await getUser(req.u.id)) || req.u;
+  return buildMiningState(u, settled);
+}));
+
+U.post('/mining/step', limiter('miningstep', 30, 60000, (req) => req.u.id), wrap(async (req) => {
+  const step = String(req.body?.step || '');
+  if (step !== 'story' && step !== 'share') fail('bad_value');
+  const field = step === 'story' ? 'mining.storyDone' : 'mining.shareDone';
+  await users.updateOne({ _id: req.u.id }, { $set: { [field]: true } });
+  const u = (await getUser(req.u.id)) || req.u;
+  return buildMiningState(u);
+}));
+
+U.post('/mining/start', limiter('miningstart', 15, 60000, (req) => req.u.id), wrap(async (req) => {
+  await settleMiningIfReady(req.u.id);
+  const u = (await getUser(req.u.id)) || req.u;
+  if (u.mining?.active) fail('mining_active', 409);
+  const principal = r2(Number(u.balance) || 0);
+  if (principal < MINING_MIN_BAL) fail('min_balance_5', 400);
+  if (!u.mining?.storyDone || !u.mining?.shareDone) fail('mining_steps_required', 400);
+  if (adsTotalOf(u) < MINING_ADS_REQ) fail('mining_ads_required', 400);
+
+  const now = Date.now();
+  const profit = r2(principal * MINING_RATE);
+  const miningObj = {
+    active: true,
+    principal,
+    profit,
+    rate: MINING_RATE,
+    startedAt: now,
+    endsAt: now + MINING_DURATION_MS,
+    storyDone: true,
+    shareDone: true,
+  };
+  const updated = await users.findOneAndUpdate(
+    { _id: req.u.id, balance: { $gte: principal }, 'mining.active': { $ne: true } },
+    [
+      {
+        $set: {
+          balance: rnd('$balance', -principal),
+          mining: miningObj,
+        },
+      },
+    ],
+    { returnDocument: 'after' },
+  );
+  if (!updated) fail('min_balance_5', 400);
+  logUserActivity(req.u.id, { type: 'mining', title: 'تفعيل التعدين (24 ساعة)', detail: `تجميد $${principal.toFixed(2)} بعائد +$${profit.toFixed(2)}`, at: now }).catch(() => {});
+  return { ok: true, mining: buildMiningState(updated), balance: r2(updated.balance) };
 }));
 
 // GET /api/sub/check — فحص حيّ ومباشر للاشتراك الإجباري من داخل التطبيق (يتجاوز الكاش)
