@@ -202,7 +202,7 @@ const fail = (code, status = 400, extra = {}) => { throw new AppError(code, stat
    المجموعات: users (_id = معرّف تيليجرام) · tasks · promos (_id = الكود) · settings · meta
    كل تعديل على الرصيد يتم بتحديث ذرّي واحد (pipeline update) مع شرط في الفلتر،
    فلا يمكن لطلبين متزامنين خصم نفس الرصيد مرتين أو استلام نفس المكافأة مرتين. */
-let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC;
+let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC, aiCacheC, aiPushC, squadsC;
 
 async function seedTasks() {
   const first = await metaC.updateOne({ _id: 'seeded' }, { $setOnInsert: { at: Date.now() } }, { upsert: true });
@@ -220,6 +220,9 @@ async function connect() {
   crashC = db.collection('crashRounds'); crashBets = db.collection('crashBets'); treasureC = db.collection('treasureGames'); supportC = db.collection('support');
   adImps = db.collection('adImpressions'); // سجل إشعارات Monetag Postback
   aiChatsC = db.collection('ai_chats'); // محادثات كل مستخدم مع Slayer AI بشكل منفصل
+  aiCacheC = db.collection('ai_semantic_cache'); // كاش دلالي دائم في MongoDB (#12)
+  aiPushC = db.collection('ai_push_ab'); // اختبار A/B للإشعارات (#13)
+  squadsC = db.collection('ai_squads'); // مهام الفرق المصغرة (#6)
   await Promise.all([
     users.createIndex({ invitedBy: 1 }), users.createIndex({ totalEarned: -1 }), users.createIndex({ joinedAt: -1 }),
     users.createIndex({ 'withdrawals.id': 1 }), promos.createIndex({ createdAt: -1 }), users.createIndex({ lastSeen: -1 }), users.createIndex({ crashSeen: -1 }), users.createIndex({ balance: -1, joinedAt: 1 }),
@@ -229,6 +232,7 @@ async function connect() {
     crashBets.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }), crashC.createIndex({ at: 1 }, { expireAfterSeconds: 7 * 86400 }),
     adImps.createIndex({ uid: 1, at: -1 }),
     supportC.createIndex({ lastAt: -1 }), aiChatsC.createIndex({ lastAt: -1 }), supportC.createIndex({ unreadAdmin: 1 }),
+    aiCacheC.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }), aiPushC.createIndex({ variant: 1 }), squadsC.createIndex({ day: 1 }),
   ]);
   await seedTasks();
   await ensureWebhook().catch((e) => console.error('setWebhook:', e.message));
@@ -405,6 +409,12 @@ async function profileOf(u) {
     refBoost: (u.refBoost && Number(u.refBoost.remaining) > 0) ? { rate: r2(u.refBoost.rate), remaining: Number(u.refBoost.remaining), total: Number(u.refBoost.total || u.refBoost.remaining), grantedAt: u.refBoost.grantedAt || 0 } : null,
     happyHour: (u.happyHour && Number(u.happyHour.expiresAt) > now) ? { mult: Number(u.happyHour.mult), expiresAt: Number(u.happyHour.expiresAt) } : null,
     dailyQuest: (u.dailyQuest && u.dailyQuest.day === day) ? u.dailyQuest : null,
+    flashMission: (u.flashMission && !u.flashMission.claimed && Number(u.flashMission.expiresAt) > now) ? u.flashMission : null,
+    mysteryBox: computeMysteryBoxState(u, day, now),
+    aiRank: computeDynamicRank(u, friends),
+    chainCombo: computeComboState(u, now),
+    microSprint: computeMicroSprint(u, c, friends, day),
+    trustTier: computeUserTrustScore(u).tier,
   };
 }
 const publicTask = (t, u) => {
@@ -594,7 +604,7 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError } })));
+app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } })));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
@@ -607,18 +617,18 @@ const tgCall = async (method, body) => {
 /** يسجّل webhook البوت ويعيد النتيجة + حالته عند تيليجرام (آخر خطأ وعدد الرسائل المعلّقة) */
 async function setupWebhook(base) {
   const url = `${base}/telegram/webhook`;
-  const r = await tgCall('setWebhook', { url, secret_token: WEBHOOK_SECRET, allowed_updates: ['message'] }).catch((e) => ({ ok: false, description: e.message }));
+  const r = await tgCall('setWebhook', { url, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query'] }).catch((e) => ({ ok: false, description: e.message }));
   const i = await tgCall('getWebhookInfo').catch(() => null);
   return { success: !!r.ok, webhook_url: url, telegram: r, info: i && i.result ? { url: i.result.url, pending: i.result.pending_update_count, last_error: i.result.last_error_message || null } : null };
 }
 
 async function ensureWebhook() { // يُسجَّل مرة واحدة فقط ما لم يتغير الرابط أو السر
   if (!BOT_TOKEN || !PUBLIC_URL || !WEBHOOK_SECRET) return;
-  const sig = crypto.createHash('sha256').update(`${PUBLIC_URL}|${WEBHOOK_SECRET}`).digest('hex');
+  const sig = crypto.createHash('sha256').update(`${PUBLIC_URL}|${WEBHOOK_SECRET}|v3_autopilot_group`).digest('hex');
   const m = await metaC.findOne({ _id: 'webhook' });
   if (m && m.sig === sig) return;
-  const j = await tgCall('setWebhook', { url: `${PUBLIC_URL}/telegram/webhook`, secret_token: WEBHOOK_SECRET, allowed_updates: ['message'] });
-  console.log(j.ok ? '✅ تم تسجيل webhook البوت' : `⚠️  فشل تسجيل webhook: ${j.description}`);
+  const j = await tgCall('setWebhook', { url: `${PUBLIC_URL}/telegram/webhook`, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query'] });
+  console.log(j.ok ? '✅ تم تسجيل webhook البوت (message + inline_query)' : `⚠️  فشل تسجيل webhook: ${j.description}`);
   if (j.ok) await metaC.updateOne({ _id: 'webhook' }, { $set: { sig } }, { upsert: true });
 }
 
@@ -639,14 +649,91 @@ async function sendWelcome(chatId) {
   });
 }
 
+// #4 — Telegram Inline AI Cards: بطاقات دعوة وتحدّي فيروسية عند كتابة @Moneyslayer1_bot في أي محادثة
+async function handleInlineQuery(iq) {
+  if (!iq || !iq.id || !iq.from) return;
+  AI_TELEMETRY.inlineQueries++;
+  const c = await CFG().catch(() => ({}));
+  const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
+  const uid = Number(iq.from.id);
+  const u = uid > 0 ? await getUser(uid).catch(() => null) : null;
+  const refCode = u?.referralCode || `ref_${uid}`;
+  const refLink = `https://t.me/${botUser}?start=${refCode}`;
+  const refReward = r2(c.referralReward || 0.30);
+  const bal = r2(u?.balance || 0);
+  const name = String(iq.from.first_name || 'صديقي').trim();
+  const results = [
+    {
+      type: 'article',
+      id: `invite_fast_${uid}`,
+      title: '💸 دعوة سريعة — اربح من مهام وإعلانات Money Slayer',
+      description: `شارك رابطك الشخصي واربح $${refReward} عن كل صديق ينضم ويكمل أول نشاط!`,
+      input_message_content: {
+        message_text: `💎 أهلاً! أدعوك لتجربة تطبيق Money Slayer للربح السريع من تيليجرام.
+
+✅ مهام يومية سهلة + إعلانات سريعة + كود برومو مجاني يوميًا من Slayer AI!
+👇 ابدأ الآن من رابطي الخاص:
+${refLink}`,
+      },
+      reply_markup: { inline_keyboard: [[{ text: '🚀 ابدأ الربح مجانًا الآن', url: refLink }]] },
+    },
+    {
+      type: 'article',
+      id: `challenge_friend_${uid}`,
+      title: '🔥 تحدّي الأرباح — هل تقدر تتفوق على رصيدي؟',
+      description: `رصيدك الحالي $${bal} — أرسل تحديًا مشوّقًا لأصدقائك!`,
+      input_message_content: {
+        message_text: `🏆 تحدي من ${name} في Money Slayer!
+
+رصيدي وصل الآن إلى $${bal} 💰 — هل تقدر تتفوق عليّ في المهام اليومية وإعلانات اليوم؟
+👇 ادخل التحدي الآن:
+${refLink}`,
+      },
+      reply_markup: { inline_keyboard: [[{ text: '⚔️ اقبل التحدي الآن', url: refLink }]] },
+    },
+    {
+      type: 'article',
+      id: `ai_promo_${uid}`,
+      title: '🎁 هدية كود برومو يومي من Slayer AI',
+      description: 'دعوة مركزة على كود البرومو المجاني ($0.10 كل 24 ساعة)',
+      input_message_content: {
+        message_text: `🎁 هل جربت Slayer AI داخل Money Slayer؟
+
+اطلب منه «كود برومو» لتحصل على مكافأة مجانية كل 24 ساعة بالإضافة لمضاعفة الأرباح!
+👇 جرّبه الآن:
+${refLink}`,
+      },
+      reply_markup: { inline_keyboard: [[{ text: '🎁 افتح Money Slayer الآن', url: refLink }]] },
+    },
+  ];
+  await tgCall('answerInlineQuery', { inline_query_id: iq.id, results, cache_time: 15, is_personal: true }).catch(() => {});
+}
+
 async function handleUpdate(up) {
+  if (up && up.callback_query) {
+    return handleOwnerAutopilotCallback(up.callback_query);
+  }
+  if (up && up.inline_query) {
+    return handleInlineQuery(up.inline_query);
+  }
   const m = up && up.message;
-  if (!m || !m.from || m.from.is_bot || !m.chat || m.chat.type !== 'private') return;
-  const t = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(String(m.text || ''));
-  if (!t) return;
-  // ضغط Start ينشئ الحساب فقط ويحفظ المُحيل مؤجَّلًا (pendingRef) — لا مكافأة إحالة حتى يفتح المستخدم التطبيق فعلًا
-  try { await registerUser(m.from, t[1], { fromBot: true }); } catch (e) { console.error('start-register:', e.message); }
-  await sendWelcome(m.chat.id);
+  if (!m || !m.from || m.from.is_bot || !m.chat) return;
+  // #7 — Group AI Trivia & Promo Drops
+  if (m.chat.type === 'group' || m.chat.type === 'supergroup') {
+    return handleGroupTriviaMessage(m).catch((e) => console.error('[group-trivia]', e?.message));
+  }
+  if (m.chat.type !== 'private') return;
+  const txt = String(m.text || m.caption || '').trim();
+  const t = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(txt);
+  if (t) {
+    // ضغط Start ينشئ الحساب فقط ويحفظ المُحيل مؤجَّلًا (pendingRef) — لا مكافأة إحالة حتى يفتح المستخدم التطبيق فعلًا
+    try { await registerUser(m.from, t[1], { fromBot: true }); } catch (e) { console.error('start-register:', e.message); }
+    return sendWelcome(m.chat.id);
+  }
+  // #1 — Native Telegram AI Bridge: الرد المباشر عبر Slayer AI على الرسائل النصية والصوتية والصور داخل محادثة البوت
+  if (txt || m.voice || m.photo) {
+    await handleBotAiMessage(m).catch((e) => console.error('[bot-ai-bridge]', e?.message));
+  }
 }
 
 app.post('/telegram/webhook', async (req, res) => {
@@ -829,7 +916,8 @@ U.post('/tasks/claim', wrap(async (req) => {
   const nu = await credit({ _id: u.id, [`${p}.status`]: 'started' }, 'task', taskRw, { ref: hhMult > 1 ? `${t.title} (×${hhMult})` : t.title },
     { set: { [p]: { status: 'done', verifyAt: st.verifyAt } }, inc: { completed: 1, [`taskDays.${day}`]: 1 } });
   if (!nu) fail('task_done', 409);
-  return { profile: await profileOf(nu), reward: taskRw, task: publicTask(t, nu) };
+  await recordComboAction(req.u.id, 'task').catch(() => {});
+  return { profile: await profileOf((await getUser(req.u.id)) || nu), reward: taskRw, task: publicTask(t, nu) };
 }));
 
 
@@ -917,6 +1005,9 @@ U.post('/checkin', wrap(async (req) => {
   const streak = curStreak(u) + 1, r = c.checkinRewards, reward = r[(streak - 1) % r.length];
   const nu = await credit({ _id: u.id, lastCheckin: u.lastCheckin }, 'checkin', reward, {}, { set: { streak, lastCheckin: Date.now() } });
   if (!nu) fail('checkin_wait', 429);
+  recordComboAction(u.id, 'checkin').catch(() => {});
+  recordPushConversion(u.id).catch(() => {});
+  if (streak === 7) sendMilestoneVoiceNudge(nu, 'streak_7', { streak }).catch(() => {});
   return { profile: await profileOf(nu), reward, streak };
 }));
 
@@ -1060,7 +1151,9 @@ U.post('/ads/claim', limiter('adsclaim', 30, 60000, (r) => r.u.id), wrap(async (
     if (cur.lastAd && now < cur.lastAd + a.cooldown * 1000) fail('ads_wait', 429, { wait: Math.ceil((cur.lastAd + a.cooldown * 1000 - now) / 1000) });
     fail('ads_pending', 409);
   }
-  return { profile: await profileOf(nu), reward: adRw };
+  await recordComboAction(req.u.id, 'ad').catch(() => {});
+  recordPushConversion(req.u.id).catch(() => {});
+  return { profile: await profileOf((await getUser(req.u.id)) || nu), reward: adRw };
 }));
 
 // ═══════════════ مسابقة السفر والعمل في هولندا ═══════════════
@@ -1135,6 +1228,9 @@ U.post('/withdraw', limiter('withdraw', 5, 60000, (r) => r.u.id), wrap(async (re
     const cur = await getUser(u.id);
     if (!cur || cur.balance < amount) fail('insufficient', 402);
     fail('rate_limited', 429, { wait: 30 });
+  }
+  if (!Array.isArray(u.withdrawals) || u.withdrawals.length === 0) {
+    sendMilestoneVoiceNudge(nu, 'first_withdraw', { amount }).catch(() => {});
   }
   if (c.aiAuto?.wdAutoAudit !== false) {
     try {
@@ -1588,6 +1684,797 @@ U.post('/support/send', limiter('supsend', 20, 60000, (req) => req.u.id), wrap(a
    • مفتاح GEMINI_API_KEY يُحفظ في متغيرات البيئة على الخادم فقط ولا يُكشف للعميل أبدًا.
    • للمستخدمين (/api/ai/help): صلاحية قراءة فقط لإعدادات التطبيق وحساب المستخدم نفسه.
    • للإدارة (POST /api/admin/ai): Function Calling على أدوات ADMIN مع تأكيد يدوي إلزامي لكل عملية تعديل أو مالية. */
+/* ═══════════════ البنية التحتية المتقدمة للذكاء الاصطناعي (15 ميزة) ═══════════════ */
+// #15 — AI Telemetry & Auto-Healing Circuit Breaker
+const AI_TELEMETRY = {
+  startedAt: Date.now(),
+  totalCalls: 0,
+  liteRouted: 0,
+  flashRouted: 0,
+  cacheHits: 0,
+  botBridgeReplies: 0,
+  inlineQueries: 0,
+  flashMissionsIssued: 0,
+  flashMissionsClaimed: 0,
+  sentimentShieldHits: 0,
+  visionCalls: 0,
+  visionTotalMs: 0,
+  milestoneNudges: 0,
+  behaviorNudges: 0,
+  aiToAdConversions: 0,
+  keys: [],
+};
+function ensureKeyTelemetry() {
+  const n = GEMINI_API_KEYS_POOL.length;
+  while (AI_TELEMETRY.keys.length < n) {
+    AI_TELEMETRY.keys.push({
+      slot: AI_TELEMETRY.keys.length + 1,
+      calls: 0,
+      ok: 0,
+      errors: 0,
+      totalMs: 0,
+      lastStatus: 0,
+      lastError: null,
+      lastUsedAt: 0,
+    });
+  }
+  return AI_TELEMETRY.keys;
+}
+function getPublicAiTelemetry() {
+  ensureKeyTelemetry();
+  return {
+    liteRouted: AI_TELEMETRY.liteRouted,
+    flashRouted: AI_TELEMETRY.flashRouted,
+    cacheHits: AI_TELEMETRY.cacheHits,
+    botBridgeReplies: AI_TELEMETRY.botBridgeReplies,
+    inlineQueries: AI_TELEMETRY.inlineQueries,
+    queueDepth: aiQueuePending.length,
+    activeRequests: aiActiveCount,
+  };
+}
+function getAdminAiTelemetry() {
+  const now = Date.now();
+  const ks = ensureKeyTelemetry().map((k, idx) => {
+    const cdUntil = geminiKeyCooldown.get(idx) || 0;
+    const cooling = cdUntil > now;
+    return {
+      slot: k.slot,
+      calls: k.calls,
+      ok: k.ok,
+      errors: k.errors,
+      avgLatencyMs: k.ok > 0 ? Math.round(k.totalMs / k.ok) : 0,
+      lastStatus: k.lastStatus,
+      lastError: k.lastError,
+      cooling,
+      cooldownSec: cooling ? Math.ceil((cdUntil - now) / 1000) : 0,
+      status: cooling ? 'cooldown' : (k.errors > 0 && k.ok === 0 ? 'warn' : 'healthy'),
+    };
+  });
+  const isolatedTools = [];
+  for (const [name, st] of AI_TOOL_HEALTH.entries()) {
+    if (st.isolatedUntil > now) {
+      isolatedTools.push({ name, failures: st.failures, remainingMin: Math.ceil((st.isolatedUntil - now) / 60000) });
+    }
+  }
+  return {
+    uptimeMin: Math.max(1, Math.round((now - AI_TELEMETRY.startedAt) / 60000)),
+    keysCount: GEMINI_API_KEYS_POOL.length,
+    keys: ks,
+    routing: { lite: AI_TELEMETRY.liteRouted, flash: AI_TELEMETRY.flashRouted, cacheHits: AI_TELEMETRY.cacheHits },
+    bot: {
+      bridgeReplies: AI_TELEMETRY.botBridgeReplies,
+      inlineQueries: AI_TELEMETRY.inlineQueries,
+      behaviorNudges: AI_TELEMETRY.behaviorNudges,
+      milestoneNudges: AI_TELEMETRY.milestoneNudges,
+      flashIssued: AI_TELEMETRY.flashMissionsIssued,
+      flashClaimed: AI_TELEMETRY.flashMissionsClaimed,
+    },
+    shield: { sentimentHits: AI_TELEMETRY.sentimentShieldHits },
+    vision: { calls: AI_TELEMETRY.visionCalls, avgMs: AI_TELEMETRY.visionCalls > 0 ? Math.round(AI_TELEMETRY.visionTotalMs / AI_TELEMETRY.visionCalls) : 0 },
+    queue: { active: aiActiveCount, pending: aiQueuePending.length, maxConcurrent: MAX_CONCURRENT_AI },
+    isolatedTools,
+  };
+}
+
+// #15 — Auto-Healing Circuit Breaker للأدوات (4 أخطاء متتالية => عزل 10 دقائق + تنبيه المالك)
+const AI_TOOL_HEALTH = new Map();
+function isAiToolIsolated(toolName) {
+  const st = AI_TOOL_HEALTH.get(toolName);
+  return !!(st && st.isolatedUntil > Date.now());
+}
+function recordAiToolHealth(toolName, ok, errMsg = '') {
+  const st = AI_TOOL_HEALTH.get(toolName) || { failures: 0, isolatedUntil: 0 };
+  if (ok) {
+    st.failures = 0;
+    st.isolatedUntil = 0;
+  } else {
+    st.failures += 1;
+    if (st.failures >= 4 && st.isolatedUntil <= Date.now()) {
+      st.isolatedUntil = Date.now() + 10 * 60 * 1000;
+      if (BOT_TOKEN && ADMIN_TG_ID) {
+        tgCall('sendMessage', {
+          chat_id: ADMIN_TG_ID,
+          text: `🚨 تنبيه Auto-Healing في Slayer AI
+
+تم عزل الأداة «${toolName}» تلقائيًا لمدة 10 دقائق بعد ${st.failures} أخطاء متتالية لحماية استقرار البوت.
+آخر خطأ: ${String(errMsg).slice(0, 140)}`,
+        }).catch(() => {});
+      }
+    }
+  }
+  AI_TOOL_HEALTH.set(toolName, st);
+}
+
+// #12 — AI Priority Queue & Backpressure (P0 المالك > P1 VIP/Vision/Tools > P2 الدردشة العادية)
+const MAX_CONCURRENT_AI = 8;
+let aiActiveCount = 0;
+const aiQueuePending = [];
+function runWithAiPriority(priority, fn) {
+  return new Promise((resolve, reject) => {
+    const task = { priority: Number(priority ?? 2), fn, resolve, reject, enqueuedAt: Date.now() };
+    const dispatch = () => {
+      if (aiActiveCount >= MAX_CONCURRENT_AI || !aiQueuePending.length) return;
+      aiQueuePending.sort((a, b) => (a.priority - b.priority) || (a.enqueuedAt - b.enqueuedAt));
+      const next = aiQueuePending.shift();
+      if (!next) return;
+      aiActiveCount++;
+      Promise.resolve().then(next.fn).then(next.resolve, next.reject).finally(() => {
+        aiActiveCount = Math.max(0, aiActiveCount - 1);
+        dispatch();
+      });
+    };
+    aiQueuePending.push(task);
+    dispatch();
+  });
+}
+
+// #11 — Smart Model Router (gemini-2.5-flash-lite للأسئلة القصيرة البسيطة و gemini-2.5-flash للصور/الصوت/الأدوات)
+const GEMINI_LITE_MODEL = process.env.GEMINI_LITE_MODEL || 'gemini-2.5-flash-lite';
+function pickSmartModel({ model, hasImage = false, hasAudio = false, hasTools = false, msgLen = 0, routeHint = 'auto' } = {}) {
+  if (routeHint === 'lite' && !hasImage && !hasAudio) {
+    AI_TELEMETRY.liteRouted++;
+    return GEMINI_LITE_MODEL;
+  }
+  if (routeHint === 'auto' && !hasImage && !hasAudio && !hasTools && msgLen > 0 && msgLen < 140) {
+    AI_TELEMETRY.liteRouted++;
+    return GEMINI_LITE_MODEL;
+  }
+  AI_TELEMETRY.flashRouted++;
+  return model || GEMINI_MODEL;
+}
+
+// #6 — User DNA Profile (بصمة سلوكية مدمجة ~40 توكن تُحقن في Slayer AI)
+function detectDialect(text = '') {
+  const t = String(text || '');
+  if (/بزاف|واش|ديال|بغيت|عافاك|مزيان|دابا|خويا|شنو|فين/i.test(t)) return 'المغربية';
+  if (/ازاي|إزاي|عايز|عاوز|ليه|كده|فشخ|يسطا|يا صاحبي|بتاع/i.test(t)) return 'المصرية';
+  if (/شلون|وش|ابغى|أبغى|يالغالي|زين|هالحين|مره/i.test(t)) return 'الخليجية';
+  if (/شو|بدي|هلق|كيفك|كتير|ليش/i.test(t)) return 'الشامية';
+  if (/[a-z]{4,}/i.test(t) && !/[؀-ۿ]/.test(t)) return /bonjour|merci|comment|argent/i.test(t) ? 'الفرنسية' : 'الإنجليزية';
+  return 'العربية';
+}
+function updateUserDna(u, msgText = '', profile = null) {
+  if (!u || !u.id) return null;
+  const now = Date.now();
+  const prev = u.aiDna || {};
+  const dialect = msgText ? detectDialect(msgText) : (prev.dialect || 'العربية');
+  const adsDone = Number(profile?.ads?.done || 0);
+  const completedTasks = Number(profile?.completedTasks || (u.completed || []).length || 0);
+  const friends = Number(profile?.friends || u.friends || 0);
+  const favActivity = friends >= 3 ? 'الدعوات' : (adsDone >= completedTasks ? 'الإعلانات' : 'المهام');
+  const peakHour = new Date(now).getUTCHours();
+  const engagementScore = Math.min(100, Math.round((Number(u.streak || 0) * 10) + (adsDone * 3) + (completedTasks * 5) + (friends * 8)));
+  const dna = {
+    favActivity,
+    dialect: dialect === 'العربية' && prev.dialect ? prev.dialect : dialect,
+    peakHour,
+    engagementScore,
+    updatedAt: now,
+  };
+  users.updateOne({ _id: u.id }, { $set: { aiDna: dna } }).catch(() => {});
+  return dna;
+}
+function formatUserDna(dna) {
+  if (!dna) return 'مستخدم جديد (قيد التحليل)';
+  return `النشاط المفضل: ${dna.favActivity || 'الإعلانات'} | اللهجة: ${dna.dialect || 'العربية'} | ساعة الذروة: ${dna.peakHour ?? 18}:00 UTC | التفاعل: ${dna.engagementScore ?? 20}/100`;
+}
+
+// #8 — Cross-Session Episodic Memory (تخزين حتى 8 أحداث مدمجة طويلة المدى لكل مستخدم)
+async function appendEpisodicMemory(userId, eventText) {
+  const uid = Number(userId);
+  const clean = String(eventText || '').trim().slice(0, 120);
+  if (!(uid > 0) || !clean) return;
+  const stamp = new Date().toISOString().slice(5, 10);
+  await users.updateOne(
+    { _id: uid },
+    { $push: { aiEpisodes: { $each: [`[${stamp}] ${clean}`], $slice: -8 } } },
+  ).catch(() => {});
+}
+function formatEpisodicMemory(u) {
+  const eps = Array.isArray(u?.aiEpisodes) ? u.aiEpisodes.slice(-6) : [];
+  return eps.length ? eps.join(' • ') : 'لا توجد أحداث سابقة مسجلة بعد';
+}
+
+// #9 — AI Dynamic Pacing (تكييف التوجيه حسب مرحلة المستخدم)
+function computeDynamicPacing(p, c) {
+  const bal = Number(p?.balance || 0);
+  const minW = Number(c?.minWithdraw || 5);
+  const friends = Number(p?.friends || 0);
+  if (bal < 0.5 && Number(p?.totalEarned || 0) < 1) {
+    return 'المرحلة: مبتدئ (Newbie) — ركّز على الانتصارات السريعة السهلة: الحضور اليومي + أسهل مهمة سريعة + أول 3 إعلانات ليشعر بالربح الفوري.';
+  }
+  if (bal < minW) {
+    const left = r2(Math.max(0, minW - bal));
+    return `المرحلة: باني الرصيد (Builder) — متبقي له $${left} فقط على السحب؛ شجّعه على سباق الإعلانات وتحدي اليوم وكود البرومو اليومي للوصول للسحب بسرعة.`;
+  }
+  return `المرحلة: محترف/VIP (Veteran — ${friends} صديق) — شجّعه على الإحالات المعززة (0.50$)، ساعة المضاعفة، والمسابقات لتعظيم الأرباح.`;
+}
+
+// #10 — Real-Time Sentiment Shield (درع كشف الغضب والإحباط وتهدئة فورية)
+const ANGRY_RE = /نصب|نصاب|كذب|كذاب|سرق|حرامي|فاشل|سيء|سيئ|زفت|غش|مستحيل|تعبت|ملل|مسخرة|مشكلة كبيرة|scam|fake|trash|wtf|ليش ما|لماذا لا يصل/i;
+function detectAngrySentiment(text = '') {
+  return ANGRY_RE.test(String(text || ''));
+}
+
+// #7 — Churn Prediction Radar (حساب احتمالية انسحاب المستخدم 0..100)
+function computeChurnScore(u, now = Date.now()) {
+  const lastSeen = Number(u?.lastSeen || u?.joinedAt || now);
+  const inactiveDays = Math.max(0, (now - lastSeen) / DAY);
+  let score = 0;
+  const reasons = [];
+  if (inactiveDays >= 5) { score += 50; reasons.push(`غياب ${Math.floor(inactiveDays)} أيام`); }
+  else if (inactiveDays >= 2) { score += 30; reasons.push(`غياب ${Math.floor(inactiveDays)} يوم`); }
+  else if (inactiveDays >= 1) { score += 15; reasons.push('لم يدخل اليوم'); }
+  if (Number(u?.streak || 0) >= 2 && u?.lastCheckin && (now - Number(u.lastCheckin)) > 26 * 3600000) {
+    score += 25; reasons.push(`سلسلة ${u.streak} أيام مهددة`);
+  }
+  if (u?.lastAngryAt && (now - Number(u.lastAngryAt)) < 3 * DAY) {
+    score += 25; reasons.push('تفاعل غاضب حديث');
+  }
+  const today = dayKey(now);
+  if (((u?.adDays || {})[today] || 0) === 0 && Number(u?.balance || 0) > 0.2) {
+    score += 10; reasons.push('0 إعلانات اليوم');
+  }
+  return { score: Math.min(100, score), reasons };
+}
+
+// #14 — Autonomous Vision Pipeline (معالجة سريعة للصور في RAM فقط + anti-fake SHA-256 + قياس زمن)
+function processVisionEvidence(userId, rawImg) {
+  const t0 = Date.now();
+  const imgData = typeof rawImg?.data === 'string' ? rawImg.data.trim() : '';
+  const rawImgMime = String(rawImg?.mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const imgMime = AI_IMAGE_MIMES.has(rawImgMime) ? (rawImgMime === 'image/jpg' ? 'image/jpeg' : rawImgMime) : 'image/jpeg';
+  const hasImage = imgData.length > 100;
+  if (!hasImage) return { hasImage: false, imgData: '', imgMime, blocked: false, ms: 0 };
+  if (imgData.length > 1800000) return { hasImage: true, blocked: true, reason: 'size', reply: 'حجم الصورة كبير جدًا، يرجى اختيار لقطة شاشة أصغر.' };
+  const fp = checkImageFingerprint(userId, imgData);
+  const ms = Date.now() - t0;
+  AI_TELEMETRY.visionCalls++;
+  AI_TELEMETRY.visionTotalMs += ms;
+  if (fp.duplicate && fp.crossAccount) {
+    return {
+      hasImage: true,
+      blocked: true,
+      reason: 'cross_account_duplicate',
+      reply: '⚠️ هذه اللقطة استُخدمت سابقًا من حساب آخر ولا يمكن اعتمادها مرة ثانية. يرجى التقاط لقطة شاشة جديدة ومباشرة من حسابك الحالي.',
+      ms,
+    };
+  }
+  return { hasImage: true, blocked: false, imgData, imgMime, ms };
+}
+
+// #3 — AI Flash Missions (مهمة خاطفة لمدة 30 دقيقة تُدفع عبر البوت وتُصرف ذرّيًا من التطبيق)
+async function issueUserFlashMission(u, { adsTarget = 3, reward = 0.05, reason = 'تحدي خاطف من Slayer AI' } = {}) {
+  if (!u || !u.id) return null;
+  const now = Date.now();
+  if (u.flashMission && !u.flashMission.claimed && Number(u.flashMission.expiresAt) > now) {
+    return u.flashMission;
+  }
+  const day = dayKey(now);
+  const curAds = (u.adDays || {})[day] || 0;
+  const fm = {
+    id: `fm_${now}_${crypto.randomBytes(2).toString('hex')}`,
+    day,
+    adsTarget: Math.max(1, Math.min(10, Math.round(Number(adsTarget) || 3))),
+    adsStart: curAds,
+    reward: r2(Math.max(0.01, Math.min(0.5, Number(reward) || 0.05))),
+    reason,
+    claimed: false,
+    createdAt: now,
+    expiresAt: now + 30 * 60 * 1000,
+  };
+  await users.updateOne({ _id: u.id }, { $set: { flashMission: fm } });
+  AI_TELEMETRY.flashMissionsIssued++;
+  if (BOT_TOKEN) {
+    const name = String(u.first_name || 'يا بطل').trim();
+    const text = `⚡ تحدي خاطف لمدة 30 دقيقة فقط يا ${name}!
+
+🎯 المهمة: شاهد ${fm.adsTarget} إعلانات خلال 30 دقيقة
+💰 المكافأة الإضافية الفورية: +$${fm.reward}
+📌 السبب: ${reason}
+
+👇 افتح Money Slayer الآن، أنجز الإعلانات، واستلم مكافأتك قبل انتهاء العداد!`;
+    const reply_markup = WEBAPP_URL ? { inline_keyboard: [[{ text: '⚡ ابدأ التحدي الخاطف الآن', web_app: { url: WEBAPP_URL } }]] } : undefined;
+    await tgCall('sendMessage', { chat_id: u.id, text, ...(reply_markup ? { reply_markup } : {}) }).catch(() => {});
+  }
+  return fm;
+}
+
+// #5 — AI Voice-Note Milestones (نغمة احتفالية صوتية + رسالة تهنئة عند الإنجازات الكبرى مع منع التكرار)
+function buildMilestoneChimeWav() {
+  const sampleRate = 8000, secs = 1.1, numSamples = Math.floor(sampleRate * secs);
+  const buf = Buffer.alloc(44 + numSamples * 2);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + numSamples * 2, 4); buf.write('WAVE', 8);
+  buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24); buf.writeUInt32LE(sampleRate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36); buf.writeUInt32LE(numSamples * 2, 40);
+  const notes = [523.25, 659.25, 783.99, 1046.5];
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const nIdx = Math.min(notes.length - 1, Math.floor(t / 0.25));
+    const env = Math.exp(-3.2 * (t - nIdx * 0.25));
+    const sample = Math.round(Math.sin(2 * Math.PI * notes[nIdx] * t) * 14000 * env);
+    buf.writeInt16LE(Math.max(-32767, Math.min(32767, sample)), 44 + i * 2);
+  }
+  return buf;
+}
+async function sendMilestoneVoiceNudge(u, milestoneKey, meta = {}) {
+  if (!BOT_TOKEN || !u || !u.id || !milestoneKey) return false;
+  const gate = await users.findOneAndUpdate(
+    { _id: u.id, milestonesNotified: { $ne: milestoneKey } },
+    { $addToSet: { milestonesNotified: milestoneKey } },
+    { returnDocument: 'after' },
+  );
+  if (!gate) return false;
+  AI_TELEMETRY.milestoneNudges++;
+  const name = String(u.first_name || 'يا بطل').trim();
+  const captions = {
+    first_withdraw: `🎉 مبروك يا ${name}! سجّلت أول طلب سحب لك في Money Slayer بقيمة $${r2(meta.amount || 0)}! استمر على هذا الإيقاع الرائع 🚀`,
+    streak_7: `🔥 أسطورة يا ${name}! أكملت 7 أيام متتالية من الحضور اليومي في Money Slayer — سلسلتك الذهبية تفتح لك مكافآت أقوى! 🏆`,
+    vip_upgrade: `👑 أهلاً بك في نادي VIP يا ${name}! أصبحت تحصل الآن على أولوية قصوى في Slayer AI ومضاعفات أرباح خاصة 💎`,
+  };
+  const caption = captions[milestoneKey] || `🏆 إنجاز جديد رائع يا ${name} في Money Slayer!`;
+  await appendEpisodicMemory(u.id, `حقق إنجاز: ${milestoneKey}`);
+  try {
+    const wav = buildMilestoneChimeWav();
+    const form = new FormData();
+    form.append('chat_id', String(u.id));
+    form.append('caption', caption);
+    form.append('title', 'Money Slayer Milestone');
+    form.append('performer', 'Slayer AI');
+    form.append('audio', new Blob([wav], { type: 'audio/wav' }), 'milestone.wav');
+    if (WEBAPP_URL) {
+      form.append('reply_markup', JSON.stringify({ inline_keyboard: [[{ text: '🏆 افتح Money Slayer', web_app: { url: WEBAPP_URL } }]] }));
+    }
+    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendAudio`, { method: 'POST', body: form, signal: AbortSignal.timeout(10000) });
+    const j = await r.json().catch(() => ({}));
+    if (j && j.ok) return true;
+  } catch {}
+  await tgCall('sendMessage', {
+    chat_id: u.id,
+    text: `🔊 ${caption}`,
+    ...(WEBAPP_URL ? { reply_markup: { inline_keyboard: [[{ text: '🏆 افتح Money Slayer', web_app: { url: WEBAPP_URL } }]] } } : {}),
+  }).catch(() => {});
+  return true;
+}
+
+// #1 — Native Telegram AI Bridge Helpers (تحميل الصوت/الصورة في RAM فقط + الرد المباشر داخل البوت)
+async function downloadTelegramFileBase64(fileId, maxBytes = 1400000) {
+  if (!BOT_TOKEN || !fileId) return null;
+  const info = await tgCall('getFile', { file_id: fileId }).catch(() => null);
+  const fp = info?.result?.file_path;
+  if (!fp) return null;
+  const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${fp}`, { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) return null;
+  const ab = await r.arrayBuffer();
+  if (ab.byteLength > maxBytes) return null;
+  return Buffer.from(ab).toString('base64');
+}
+
+async function handleBotAiMessage(m) {
+  const chatId = m.chat.id;
+  const uid = Number(m.from.id);
+  if (!(uid > 0)) return;
+  // #13 — Live Typing indicator inside Telegram Bot
+  await tgCall('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+  let u = await getUser(uid);
+  if (!u) {
+    try { await registerUser(m.from, null, { fromBot: true }); u = await getUser(uid); } catch {}
+  }
+  if (!u || u.banned) return;
+  const rawMsg = supClean(m.text || m.caption || '').slice(0, 600);
+  let audioObj = null;
+  let imgObj = null;
+  if (m.voice?.file_id) {
+    const b64 = await downloadTelegramFileBase64(m.voice.file_id, 1200000);
+    if (b64) audioObj = { data: b64, mimeType: 'audio/ogg' };
+  }
+  if (Array.isArray(m.photo) && m.photo.length) {
+    const best = m.photo[m.photo.length - 1];
+    const b64 = await downloadTelegramFileBase64(best.file_id, 1500000);
+    if (b64) imgObj = { data: b64, mimeType: 'image/jpeg' };
+  }
+  const msg = rawMsg || (audioObj ? '🎤 رسالة صوتية عبر البوت' : (imgObj ? '🖼️ صورة مرفقة عبر البوت' : ''));
+  if (!msg) return;
+
+  const vis = imgObj ? processVisionEvidence(u.id, imgObj) : { hasImage: false, blocked: false };
+  if (vis.blocked) {
+    await logAiChat(u, msg, vis.reply);
+    return tgCall('sendMessage', { chat_id: chatId, text: vis.reply }).catch(() => {});
+  }
+
+  const [c, p, chatDoc] = await Promise.all([CFG(), profileOf(u), aiChatsC ? aiChatsC.findOne({ _id: u.id }) : null]);
+  const dna = updateUserDna(u, rawMsg, p);
+  const pacing = computeDynamicPacing(p, c);
+  const isAngry = detectAngrySentiment(rawMsg);
+  if (isAngry) {
+    AI_TELEMETRY.sentimentShieldHits++;
+    users.updateOne({ _id: u.id }, { $set: { lastAngryAt: Date.now() } }).catch(() => {});
+  }
+  const hist = (chatDoc?.messages || []).slice(-6).map((x) => ({ role: x.from === 'user' ? 'user' : 'model', text: x.text }));
+
+  let reply = '';
+  if (!audioObj && !imgObj && rawMsg) {
+    const cached = matchSemanticFaqCache(rawMsg, c, p);
+    if (cached) {
+      AI_TELEMETRY.cacheHits++;
+      reply = cached.reply;
+    }
+  }
+  if (!reply && GEMINI_API_KEY) {
+    const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
+    const refLink = `https://t.me/${botUser}?start=${p.referralCode || `ref_${u.id}`}`;
+    const sys = `أنت «Slayer AI»، المساعد الذكي الرسمي لتطبيق Money Slayer داخل محادثة بوت تيليجرام.
+أجب بإيجاز شديد وودود (3 إلى 5 أسطر كحد أقصى، بدون نجوم ماركداون أو رموز #).
+سياسة السحوبات: لا تفصح أبدًا عن تفاصيل أو أرقام سحوبات مستخدمين آخرين؛ طمئن المستخدم فقط أن الكثيرين سحبوا بنجاح.
+بيانات المستخدم: الاسم ${fullName(u)} | الرصيد $${p.balance} | الحد الأدنى للسحب $${c.minWithdraw} | الإعلانات اليوم ${p.ads?.done || 0}/${p.ads?.limit || c.ads.dailyLimit} | المهام المكتملة ${p.completedTasks} | السلسلة ${p.streak} يوم | رابط الدعوة ${refLink}
+بصمة المستخدم (DNA): ${formatUserDna(dna)}
+الذاكرة التاريخية: ${formatEpisodicMemory(u)}
+استراتيجية التوجيه: ${pacing}
+${isAngry ? 'تنبيه درع المشاعر: المستخدم يبدو محبطًا أو غاضبًا الآن! اعتذر بلطف، طمئنه فورًا، واقترح عليه فتح التطبيق لتفعيل ساعة المضاعفة أو فحص المشكلة.' : ''}`;
+    const userParts = [];
+    if (audioObj) userParts.push({ inlineData: { mimeType: audioObj.mimeType, data: audioObj.data } });
+    if (vis.hasImage) userParts.push({ inlineData: { mimeType: vis.imgMime, data: vis.imgData } });
+    userParts.push({ text: rawMsg || (audioObj ? 'استمع للرسالة الصوتية وأجب بإيجاز.' : 'افحص هذه الصورة وساعد المستخدم بإيجاز.') });
+    try {
+      const j = await callGemini({
+        system: sys,
+        contents: [...cleanAiHistory(hist), { role: 'user', parts: userParts }],
+        priority: u.id === ADMIN_TG_ID ? 0 : (vis.hasImage || audioObj ? 1 : 2),
+        hasImage: vis.hasImage,
+        hasAudio: !!audioObj,
+        hasTools: false,
+        msgLen: rawMsg.length,
+      });
+      const parts = j?.candidates?.[0]?.content?.parts || [];
+      reply = stripAiMarkdown(parts.map((x) => x.text || '').join(''));
+    } catch (e) {
+      console.error('[bot-ai-bridge] gemini err:', e?.message);
+    }
+  }
+  if (!reply) reply = localUserAiFallback(msg, c, p);
+  await logAiChat(u, msg, reply, { channel: 'telegram_bot' });
+  AI_TELEMETRY.botBridgeReplies++;
+  const buttons = [];
+  if (WEBAPP_URL) {
+    buttons.push([{ text: '💸 افتح Money Slayer الآن', web_app: { url: WEBAPP_URL } }]);
+  }
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: reply.slice(0, 3900),
+    ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
+  }).catch(() => {});
+}
+
+/* ═══════════════ البنية التحتية العميقة الجيل الثاني (15 ميزة إضافية) ═══════════════ */
+
+// #1 — AI Adaptive Mystery Box (صندوق الغموض التكيّفي 2.5D بنظام المكافأة المتغيرة)
+function computeMysteryBoxState(u, day = dayKey(), now = Date.now()) {
+  const openedToday = (u?.mysteryBoxDays || {})[day] || 0;
+  const maxPerDay = 3;
+  const adsToday = (u?.adDays || {})[day] || 0;
+  const tasksToday = (u?.taskDays || {})[day] || 0;
+  const charge = adsToday + tasksToday * 2;
+  const thresholds = [4, 10, 18];
+  const nextThreshold = thresholds[Math.min(openedToday, thresholds.length - 1)];
+  const prevBase = openedToday > 0 ? thresholds[openedToday - 1] : 0;
+  const stepNeed = Math.max(1, nextThreshold - prevBase);
+  const stepDone = Math.max(0, Math.min(stepNeed, charge - prevBase));
+  const ready = openedToday < maxPerDay && charge >= nextThreshold;
+  return {
+    openedToday,
+    maxPerDay,
+    charge,
+    stepDone,
+    stepNeed,
+    ready,
+    remainingToUnlock: Math.max(0, nextThreshold - charge),
+    lastPrize: u?.lastMysteryPrize && u.lastMysteryPrize.day === day ? u.lastMysteryPrize : null,
+    checkedAt: now,
+  };
+}
+
+// #3 — AI Dynamic Ranks & Title Forge (نظام الرتب والألقاب الذكية بامتيازات حقيقية)
+function computeDynamicRank(u, friendsCount = 0) {
+  const earned = Number(u?.totalEarned || 0);
+  const streak = Number(u?.streak || 0);
+  const tasks = Number(u?.completed || 0);
+  const score = Math.round(earned * 12 + streak * 6 + tasks * 4 + Number(friendsCount || 0) * 10);
+  if (score >= 220) return { tier: 5, code: 'legend', title: 'أسطورة Money Slayer', perk: '+10 إعلانات يوميًا + أولوية AI قصوى', bonusAds: 10, color: '#ffc55a', score, nextAt: 500 };
+  if (score >= 120) return { tier: 4, code: 'ambassador', title: 'سفير الدعوات الذهبي', perk: '+6 إعلانات يوميًا + أولوية AI', bonusAds: 6, color: '#62e4bc', score, nextAt: 220 };
+  if (score >= 60) return { tier: 3, code: 'hunter', title: 'صياد الأرباح المحترف', perk: '+4 إعلانات يوميًا', bonusAds: 4, color: '#7cc4ff', score, nextAt: 120 };
+  if (score >= 20) return { tier: 2, code: 'sprinter', title: 'منافس صاعد', perk: '+2 إعلان يوميًا', bonusAds: 2, color: '#ffbe6b', score, nextAt: 60 };
+  return { tier: 1, code: 'rookie', title: 'مبتدئ طموح', perk: 'افتح أول صندوق غموض للترقية', bonusAds: 0, color: '#b4c1d8', score, nextAt: 20 };
+}
+
+// #4 — AI Chain Combo Multiplier (مضاعف الكومبو المتسلسل خلال 15 دقيقة)
+const COMBO_WINDOW_MS = 15 * 60 * 1000;
+function computeComboState(u, now = Date.now()) {
+  const cc = u?.chainCombo;
+  if (!cc || !Array.isArray(cc.actions) || Number(cc.expiresAt || 0) <= now) {
+    return { active: false, count: 0, mult: 1.0, actions: [], expiresAt: 0 };
+  }
+  const uniq = [...new Set(cc.actions)];
+  const mult = uniq.length >= 3 ? 1.35 : (uniq.length === 2 ? 1.15 : 1.0);
+  return { active: uniq.length >= 2, count: uniq.length, mult, actions: uniq, expiresAt: Number(cc.expiresAt) };
+}
+async function recordComboAction(userId, actionType) {
+  const uid = Number(userId);
+  if (!(uid > 0)) return null;
+  const now = Date.now();
+  const u = await getUser(uid);
+  if (!u) return null;
+  const prev = (u.chainCombo && Number(u.chainCombo.expiresAt) > now && Array.isArray(u.chainCombo.actions)) ? u.chainCombo.actions : [];
+  const nextActions = [...new Set([...prev, actionType])];
+  const nextCombo = { actions: nextActions, expiresAt: now + COMBO_WINDOW_MS, updatedAt: now };
+  await users.updateOne({ _id: uid }, { $set: { chainCombo: nextCombo } }).catch(() => {});
+  return nextCombo;
+}
+
+// #5 — AI Micro-Sprint to Cashout (خارطة الـ 20 دقيقة للسحب عند الوصول لـ 70%+)
+function computeMicroSprint(u, c, friends = 0, day = dayKey()) {
+  const minW = r2(c?.minWithdraw || 5);
+  const bal = r2(u?.balance || 0);
+  const ratio = minW > 0 ? bal / minW : 0;
+  if (ratio < 0.70 || bal >= minW) return null;
+  const left = r2(minW - bal);
+  const adRw = Math.max(0.005, Number(c?.ads?.reward || 0.01));
+  const adsNeeded = Math.min(25, Math.max(1, Math.ceil(left / adRw)));
+  return {
+    active: true,
+    percent: Math.min(99, Math.round(ratio * 100)),
+    remaining: left,
+    minWithdraw: minW,
+    steps: [
+      `شاهد ${Math.min(adsNeeded, 10)} إعلانات سريعة (+$${r2(Math.min(adsNeeded, 10) * adRw)})`,
+      'اطلب كود برومو اليوم ($0.10) من Slayer AI',
+      friends < 2 ? `ادعُ صديقًا واحدًا لربح +$${r2(c?.referralReward || 0.30)}` : 'افتح صندوق الغموض 2.5D لمكافأة فورية',
+    ],
+  };
+}
+
+// #11 — Indexed RAG-Lite Knowledge Retrieval (استرجاع أذكى مقطعين فقط من قاعدة المعرفة)
+function normalizeArabicText(s = '') {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[ً-ٰٟ]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[^؀-ۿa-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function retrieveRagKnowledge(query, rawKnowledge = '') {
+  const kb = String(rawKnowledge || '').trim();
+  if (!kb) return '';
+  const chunks = kb.split(/\n\s*\n|\n(?=[-•*\d])/).map((x) => x.trim()).filter(Boolean);
+  if (chunks.length <= 2) return kb.slice(0, 800);
+  const qTokens = new Set(normalizeArabicText(query).split(' ').filter((w) => w.length > 1));
+  const scored = chunks.map((ch) => {
+    const cTokens = normalizeArabicText(ch).split(' ');
+    let hits = 0;
+    for (const t of cTokens) if (qTokens.has(t)) hits++;
+    return { ch, hits };
+  });
+  scored.sort((a, b) => b.hits - a.hits);
+  const top = scored.slice(0, 2).map((x) => x.ch).join('\n');
+  return top.slice(0, 800);
+}
+
+// #12 — Persistent Semantic Cache in MongoDB (كاش دائم بـ TTL 12 ساعة لا يضيع عند إعادة التشغيل)
+async function getPersistentAiCache(rawMsg) {
+  if (!aiCacheC || !rawMsg) return null;
+  const norm = normalizeArabicText(rawMsg);
+  if (norm.length < 4 || norm.length > 140) return null;
+  if (/رصيد|حسابي|سحبي|ايدي|id|رابطي|برومو|مضاعف|تحدي/i.test(norm)) return null; // لا تكشّف بيانات شخصية
+  const key = crypto.createHash('sha1').update(norm).digest('hex');
+  const doc = await aiCacheC.findOne({ _id: key }).catch(() => null);
+  if (doc && doc.reply) {
+    AI_TELEMETRY.cacheHits++;
+    aiCacheC.updateOne({ _id: key }, { $inc: { hits: 1 } }).catch(() => {});
+    return doc.reply;
+  }
+  return null;
+}
+async function setPersistentAiCache(rawMsg, reply) {
+  if (!aiCacheC || !rawMsg || !reply) return;
+  const norm = normalizeArabicText(rawMsg);
+  if (norm.length < 4 || norm.length > 140) return;
+  if (/رصيد|حسابي|سحبي|ايدي|id|رابطي|برومو|مضاعف|تحدي|\$/i.test(norm)) return;
+  const key = crypto.createHash('sha1').update(norm).digest('hex');
+  await aiCacheC.updateOne(
+    { _id: key },
+    { $set: { norm, reply: String(reply).slice(0, 900), expireAt: new Date(Date.now() + 12 * 3600000), updatedAt: Date.now() }, $inc: { hits: 0 } },
+    { upsert: true },
+  ).catch(() => {});
+}
+
+// #13 — AI Push Notification A/B Optimizer (اختبار 3 صياغات وقياس معدل الفتح الفعلي)
+const PUSH_VARIANTS = ['V1_urgency', 'V2_reward', 'V3_social'];
+async function pickPushVariant() {
+  if (!aiPushC) return PUSH_VARIANTS[0];
+  try {
+    const docs = await aiPushC.find({}).toArray();
+    const map = new Map(docs.map((d) => [d._id, d]));
+    if (Math.random() < 0.2) return PUSH_VARIANTS[Math.floor(Math.random() * PUSH_VARIANTS.length)];
+    let best = PUSH_VARIANTS[0], bestRate = -1;
+    for (const v of PUSH_VARIANTS) {
+      const d = map.get(v) || { sent: 1, converted: 0 };
+      const rate = Number(d.converted || 0) / Math.max(1, Number(d.sent || 1));
+      if (rate > bestRate) { bestRate = rate; best = v; }
+    }
+    return best;
+  } catch { return PUSH_VARIANTS[0]; }
+}
+async function recordPushSent(userId, variant) {
+  if (!aiPushC || !variant) return;
+  await aiPushC.updateOne({ _id: variant }, { $inc: { sent: 1 }, $set: { updatedAt: Date.now() } }, { upsert: true }).catch(() => {});
+  await users.updateOne({ _id: Number(userId) }, { $set: { lastPushVariant: variant, lastPushAt: Date.now() } }).catch(() => {});
+}
+async function recordPushConversion(userId) {
+  if (!aiPushC) return;
+  const u = await getUser(Number(userId));
+  if (!u || !u.lastPushVariant || !u.lastPushAt) return;
+  if (Date.now() - Number(u.lastPushAt) > 4 * 3600000) return;
+  const v = u.lastPushVariant;
+  await users.updateOne({ _id: u.id }, { $unset: { lastPushVariant: '', lastPushAt: '' } }).catch(() => {});
+  await aiPushC.updateOne({ _id: v }, { $inc: { converted: 1 } }, { upsert: true }).catch(() => {});
+}
+
+// #14 — AI Trust Score & Anti-Farm Engine (درع الثقة 0..100 وكشف المزارع الوهمية)
+function computeUserTrustScore(u) {
+  let score = 82;
+  const flags = [];
+  const ageDays = Math.max(0, (Date.now() - Number(u?.joinedAt || Date.now())) / DAY);
+  if (ageDays >= 7) score += 8;
+  if (Number(u?.streak || 0) >= 3) score += 6;
+  if (Number(u?.completed || 0) >= 3) score += 4;
+  const today = dayKey();
+  const adsToday = (u?.adDays || {})[today] || 0;
+  if (adsToday > 45 && Number(u?.completed || 0) === 0) { score -= 22; flags.push('إعلانات مكثفة بلا مهام'); }
+  if (Number(u?.friends || 0) >= 10 && Number(u?.completed || 0) === 0) { score -= 25; flags.push('إحالات كثيفة بلا نشاط'); }
+  if (u?.lastAngryAt && Date.now() - Number(u.lastAngryAt) < 2 * DAY) { score -= 5; flags.push('توتر حديث'); }
+  const clamped = Math.max(10, Math.min(100, score));
+  const tier = clamped >= 80 ? 'trusted' : (clamped >= 55 ? 'normal' : 'review');
+  return { score: clamped, tier, flags };
+}
+
+// #7 — Group AI Trivia & Promo Drops (مسابقات وقطرات سريعة في مجموعة تيليجرام)
+let activeGroupDrop = null;
+const GROUP_TRIVIA_BANK = [
+  { q: 'ما هو اسم المساعد الذكي داخل تطبيق Money Slayer؟', a: ['slayer', 'سلاير', 'slayer ai'] },
+  { q: 'كم قيمة كود البرومو اليومي الذي يمنحه Slayer AI كل 24 ساعة؟ (اكتب الرقم فقط مثل 0.10)', a: ['0.10', '0.1', '10'] },
+  { q: 'ما اسم الصندوق الذكي الجديد الذي يمنحك مكافآت عشوائية يومية داخل التطبيق؟', a: ['الغموض', 'صندوق الغموض', 'mystery'] },
+  { q: 'كم عدد الأيام اللازمة لإكمال دورة سلسلة الحضور الأسبوعية؟', a: ['7', 'سبعة', 'سبع'] },
+];
+async function triggerGroupTriviaDrop(chatIdArg = null) {
+  const cfg = await CFG().catch(() => ({}));
+  const chatId = chatIdArg || Number(process.env.GROUP_CHAT_ID || cfg.groupChatId || 0);
+  if (!BOT_TOKEN || !chatId) return { ok: false, error: 'group_chat_id_not_set' };
+  const item = GROUP_TRIVIA_BANK[Math.floor(Math.random() * GROUP_TRIVIA_BANK.length)];
+  activeGroupDrop = {
+    id: `gd_${Date.now()}`,
+    chatId,
+    question: item.q,
+    answers: item.a,
+    reward: 0.04,
+    winners: [],
+    maxWinners: 5,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  };
+  const text = `🎁 قطرة Money Slayer السريعة (لمدة 10 دقائق)!
+
+❓ السؤال: ${item.q}
+💰 الجائزة: +$0.04 فورية لأسرع 5 مجيبين صحيحين!
+
+⚡ اكتب إجابتك هنا في المجموعة الآن!`;
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    ...(WEBAPP_URL ? { reply_markup: { inline_keyboard: [[{ text: '💸 افتح Money Slayer', web_app: { url: WEBAPP_URL } }]] } } : {}),
+  }).catch(() => {});
+  return { ok: true, chatId, question: item.q };
+}
+async function handleGroupTriviaMessage(m) {
+  const chatId = m.chat.id;
+  if (chatId) {
+    settingsC.updateOne({ _id: 'main' }, { $set: { groupChatId: chatId } }, { upsert: true }).catch(() => {});
+  }
+  if (!activeGroupDrop || activeGroupDrop.chatId !== chatId || Date.now() > activeGroupDrop.expiresAt) return;
+  if (activeGroupDrop.winners.length >= activeGroupDrop.maxWinners) return;
+  const uid = Number(m.from.id);
+  if (activeGroupDrop.winners.includes(uid)) return;
+  const txt = normalizeArabicText(m.text || '');
+  if (!txt) return;
+  const matched = activeGroupDrop.answers.some((ans) => txt.includes(normalizeArabicText(ans)));
+  if (!matched) return;
+  const u = await getUser(uid);
+  if (!u || u.banned) return;
+  activeGroupDrop.winners.push(uid);
+  await credit({ _id: uid }, 'gift', activeGroupDrop.reward, { ref: 'فائز مسابقة المجموعة السريعة' }).catch(() => {});
+  await appendEpisodicMemory(uid, `فاز بقطرة المجموعة (+$${activeGroupDrop.reward})`);
+  const left = activeGroupDrop.maxWinners - activeGroupDrop.winners.length;
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    reply_to_message_id: m.message_id,
+    text: `🎉 مبروك ${m.from.first_name || 'يا بطل'}! إجابة صحيحة وأُضيف +$${activeGroupDrop.reward} لرصيدك في Money Slayer!${left > 0 ? ` (متبقي ${left} فائزين)` : ' 🏁 اكتمل عدد الفائزين!'}`,
+  }).catch(() => {});
+}
+
+// #15 — Admin AI Autopilot Interactive Control Room (أزرار قرار فورية للمالك داخل تيليجرام)
+async function sendOwnerAutopilotBrief() {
+  if (!BOT_TOKEN || !ADMIN_TG_ID) return { ok: false, error: 'no_admin_tg' };
+  const ins = await ADMIN.aiInsights();
+  const t = ins.telemetry || {};
+  const text = `🤖 غرفة عمليات Money Slayer (AI Autopilot)
+
+📺 إعلانات اليوم: ${ins.adsRoi?.todayAds || 0} · مكافآت: $${ins.adsRoi?.todayRewards || 0}
+📡 مفاتيح AI: ${t.keysCount || 5} (Lite: ${t.routing?.lite || 0} | Flash: ${t.routing?.flash || 0} | كاش: ${t.routing?.cacheHits || 0})
+🎯 مهددون بالانسحاب: ${ins.churnRadar?.highRisk || 0} (خطر عالٍ)
+🛡️ سحوبات معلّقة: ${ins.pendingRisks?.length || 0}
+
+👇 نفّذ أي قرار فورًا بضغطة زر:`;
+  await tgCall('sendMessage', {
+    chat_id: ADMIN_TG_ID,
+    text,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '⚡ إطلاق تحدي خاطف (10)', callback_data: 'ap_flash10' }, { text: '🎯 قطرة مسابقة بالمجموعة', callback_data: 'ap_groupdrop' }],
+        [{ text: '🚀 استعادة الخاملين (15)', callback_data: 'ap_winback15' }, { text: '📡 فحص مفاتيح AI الـ 5', callback_data: 'ap_keys' }],
+      ],
+    },
+  }).catch(() => {});
+  return { ok: true };
+}
+async function handleOwnerAutopilotCallback(cb) {
+  if (!cb || !cb.id) return;
+  const fromId = Number(cb.from?.id);
+  if (!ADMIN_TG_ID || fromId !== Number(ADMIN_TG_ID)) {
+    return tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: '⛔ خاص بمالك التطبيق فقط.', show_alert: true }).catch(() => {});
+  }
+  const data = String(cb.data || '');
+  let msg = 'تم التنفيذ ✓';
+  try {
+    if (data === 'ap_flash10') {
+      const r = await ADMIN.aiTriggerFlashMission({ adsTarget: 3, reward: 0.05, limit: 10 });
+      msg = `⚡ تم إطلاق التحدي الخاطف لـ ${r.issued} مستخدم!`;
+    } else if (data === 'ap_groupdrop') {
+      const r = await triggerGroupTriviaDrop();
+      msg = r.ok ? `🎯 تم إطلاق مسابقة المجموعة بنجاح!` : '⚠️ أرسل رسالة في المجموعة أولاً ليتعرف البوت عليها.';
+    } else if (data === 'ap_winback15') {
+      const r = await ADMIN.aiWinback({ days: 3, limit: 15 });
+      msg = `🚀 تم إرسال استعادة إلى ${r.sent} مستخدم خامل!`;
+    } else if (data === 'ap_keys') {
+      const t = getAdminAiTelemetry();
+      msg = `📡 المفاتيح الـ ${t.keysCount}: ` + t.keys.map((k) => `#${k.slot}:${k.cooling ? 'تبريد' : '✓'}(${k.ok})`).join(' ');
+    }
+  } catch (e) {
+    msg = `⚠️ خطأ: ${e.message}`;
+  }
+  await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: msg.slice(0, 190), show_alert: true }).catch(() => {});
+}
+
 function orderedGeminiKeys() {
   const n = GEMINI_API_KEYS_POOL.length;
   if (!n) return [];
@@ -1606,47 +2493,70 @@ function orderedGeminiKeys() {
   return ready.length ? [...ready, ...cooling] : cooling;
 }
 
-async function callGemini({ system, contents, tools, model = GEMINI_MODEL }) {
+async function callGemini({ system, contents, tools, model = GEMINI_MODEL, priority = 2, hasImage = false, hasAudio = false, hasTools, msgLen = 0, routeHint = 'auto' }) {
   if (!GEMINI_API_KEYS_POOL.length) return null;
-  const models = [...new Set([model, ...GEMINI_FALLBACK_MODELS].filter(Boolean))];
+  const useTools = typeof hasTools === 'boolean' ? hasTools : !!(Array.isArray(tools) && tools.length);
+  const chosenModel = pickSmartModel({ model, hasImage, hasAudio, hasTools: useTools, msgLen, routeHint });
+  const models = [...new Set([chosenModel, model, ...GEMINI_FALLBACK_MODELS].filter(Boolean))];
   const isVertex = GEMINI_PROVIDER === 'vertex';
-  const keys = orderedGeminiKeys();
-  let lastErr = null;
-  for (const m of models) {
-    const url = isVertex
-      ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
-      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`;
-    const payload = {
-      systemInstruction: { role: 'system', parts: [{ text: system }] },
-      contents,
-      generationConfig: { temperature: 0.4, maxOutputTokens: 700 },
-    };
-    if (tools) payload.tools = tools;
-    for (const { idx, key } of keys) {
-      const r = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': key,
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(22000),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (r.ok && j.candidates && j.candidates[0]) { lastAiError = null; return j; }
-      const errMsg = j?.error?.message || `Gemini HTTP ${r.status}`;
-      lastAiError = `${m} [key#${idx + 1}] (${r.status}): ${String(errMsg).slice(0, 160)}`;
-      console.error('[Gemini AI]', isVertex ? 'vertex-express' : 'aistudio', `key#${idx + 1}`, m, r.status, errMsg);
-      lastErr = new Error(errMsg);
-      if (r.status === 429 || r.status === 403 || r.status === 401) {
-        geminiKeyCooldown.set(idx, Date.now() + 65000);
-        continue; // جرّب المفتاح التالي فورًا
+  ensureKeyTelemetry();
+
+  return runWithAiPriority(priority, async () => {
+    const keys = orderedGeminiKeys();
+    let lastErr = null;
+    AI_TELEMETRY.totalCalls++;
+    for (const m of models) {
+      const url = isVertex
+        ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`;
+      const payload = {
+        systemInstruction: { role: 'system', parts: [{ text: system }] },
+        contents,
+        generationConfig: { temperature: 0.4, maxOutputTokens: 700 },
+      };
+      if (tools) payload.tools = tools;
+      for (const { idx, key } of keys) {
+        const kt = AI_TELEMETRY.keys[idx];
+        const t0 = Date.now();
+        if (kt) { kt.calls++; kt.lastUsedAt = t0; }
+        let r;
+        try {
+          r = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': key,
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(22000),
+          });
+        } catch (netErr) {
+          if (kt) { kt.errors++; kt.lastStatus = 0; kt.lastError = String(netErr.message).slice(0, 90); }
+          lastErr = netErr;
+          continue;
+        }
+        const j = await r.json().catch(() => ({}));
+        const elapsed = Date.now() - t0;
+        if (r.ok && j.candidates && j.candidates[0]) {
+          if (kt) { kt.ok++; kt.totalMs += elapsed; kt.lastStatus = r.status; kt.lastError = null; }
+          lastAiError = null;
+          return j;
+        }
+        const errMsg = j?.error?.message || `Gemini HTTP ${r.status}`;
+        if (kt) { kt.errors++; kt.lastStatus = r.status; kt.lastError = String(errMsg).slice(0, 90); }
+        lastAiError = `${m} [key#${idx + 1}] (${r.status}): ${String(errMsg).slice(0, 160)}`;
+        console.error('[Gemini AI]', isVertex ? 'vertex-express' : 'aistudio', `key#${idx + 1}`, m, r.status, errMsg);
+        lastErr = new Error(errMsg);
+        if (r.status === 429 || r.status === 403 || r.status === 401) {
+          geminiKeyCooldown.set(idx, Date.now() + 65000);
+          continue; // جرّب المفتاح التالي فورًا
+        }
+        if (r.status === 404) break; // النموذج غير متاح، انتقل للنموذج الاحتياطي
+        if (r.status < 500) throw lastErr;
       }
-      if (r.status === 404) break; // النموذج غير متاح، انتقل للنموذج الاحتياطي
-      if (r.status < 500) throw lastErr;
     }
-  }
-  throw lastErr || new Error('gemini_error');
+    throw lastErr || new Error('gemini_error');
+  });
 }
 
 const cleanAiHistory = (hist) => {
@@ -2103,7 +3013,7 @@ U.post('/ai/feedback', wrap(async (req) => {
   const rating = req.body?.rating === 'up' ? 'up' : (req.body?.rating === 'down' ? 'down' : '');
   const snippet = supClean(req.body?.text || '').slice(0, 180);
   if (!rating) fail('bad_value');
-  await aiChats.updateOne(
+  await aiChatsC.updateOne(
     { _id: req.u.id },
     { $push: { feedback: { $each: [{ rating, snippet, at: Date.now() }], $slice: -30 } } },
     { upsert: true },
@@ -2119,12 +3029,11 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   const audioDur = Math.max(1, Math.min(35, Math.round(Number(rawAudio?.duration) || 1)));
   const hasAudio = audioData.length > 80;
   if (hasAudio && audioData.length > 1400000) fail('bad_value', 'الرسالة الصوتية طويلة جدًا، يرجى تسجيل 30 ثانية كحد أقصى.');
-  const rawImg = req.body?.image;
-  const imgData = typeof rawImg?.data === 'string' ? rawImg.data.trim() : '';
-  const rawImgMime = String(rawImg?.mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
-  const imgMime = AI_IMAGE_MIMES.has(rawImgMime) ? (rawImgMime === 'image/jpg' ? 'image/jpeg' : rawImgMime) : 'image/jpeg';
-  const hasImage = imgData.length > 100;
-  if (hasImage && imgData.length > 1800000) fail('bad_value', 'حجم الصورة كبير جدًا، يرجى اختيار لقطة شاشة أصغر.');
+  const vis = processVisionEvidence(req.u.id, req.body?.image);
+  if (vis.blocked && vis.reason === 'size') fail('bad_value', vis.reply);
+  const imgData = vis.imgData || '';
+  const imgMime = vis.imgMime || 'image/jpeg';
+  const hasImage = !!vis.hasImage;
   const rawMsg = supClean(req.body?.message).slice(0, 600);
   let msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : (hasImage ? '🖼️ لقطة شاشة مرفقة للفحص' : ''));
   if (!msg) fail('bad_value');
@@ -2140,13 +3049,9 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   const qCheck = checkUserAiTierQuota(req.u, hasImage);
   if (!qCheck.ok) return { reply: qCheck.reply, poweredBy: 'quota' };
 
-  if (hasImage) {
-    const fp = checkImageFingerprint(req.u.id, imgData);
-    if (fp.duplicate && fp.crossAccount) {
-      const rep = '⚠️ هذه اللقطة استُخدمت سابقًا من حساب آخر ولا يمكن اعتمادها مرة ثانية. يرجى التقاط لقطة شاشة جديدة ومباشرة من حسابك الحالي.';
-      await logAiChat(req.u, msg, rep);
-      return { reply: rep, poweredBy: 'guard' };
-    }
+  if (vis.blocked && vis.reason === 'cross_account_duplicate') {
+    await logAiChat(req.u, msg, vis.reply);
+    return { reply: vis.reply, poweredBy: 'guard' };
   }
 
   const [c, p, allTasks] = await Promise.all([CFG(), profileOf(req.u), tasksC.find({ active: { $ne: false } }).toArray()]);
@@ -2154,8 +3059,16 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
   if (!hasAudio && !hasImage && rawMsg) {
     const cached = matchSemanticFaqCache(rawMsg, c, p);
     if (cached) {
+      AI_TELEMETRY.cacheHits++;
       await logAiChat(req.u, msg, cached.reply);
       const out = { ...cached, poweredBy: 'cache' };
+      AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
+      return out;
+    }
+    const dbCached = await getPersistentAiCache(rawMsg);
+    if (dbCached) {
+      await logAiChat(req.u, msg, dbCached);
+      const out = { reply: dbCached, poweredBy: 'db_cache' };
       AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
       return out;
     }
@@ -2224,6 +3137,9 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
 - آخر السحوبات: ${recentWds}
 - آخر العمليات: ${recentHist}
 - ذاكرة تفضيلات المستخدم: ${req.u.aiMemory || 'لا توجد تفضيلات مسجلة بعد'}
+- بصمة المستخدم (User DNA): ${formatUserDna(updateUserDna(req.u, rawMsg, p))}
+- الذاكرة التاريخية (Episodic Memory): ${formatEpisodicMemory(req.u)}
+- استراتيجية التوجيه الديناميكي: ${computeDynamicPacing(p, c)}${detectAngrySentiment(rawMsg) ? (AI_TELEMETRY.sentimentShieldHits++, users.updateOne({ _id: req.u.id }, { $set: { lastAngryAt: Date.now() } }).catch(() => {}), '\n- 🚨 تنبيه درع المشاعر (Sentiment Shield): المستخدم يبدو محبطًا أو غاضبًا! استمع له بتعاطف صادق، هدّئه فورًا، وقدّم له حلاً سريعًا أو اقترح تفعيل ساعة المضاعفة أو فحص مشكلته بدقة.') : ''}
 - المهام المفتوحة لهذا المستخدم (غير مكتملة بعد):
 ${openTasksList}
 إذا طلب المستخدم «خطة ربح» أو «كم يلزمني لأصل للسحب» أو «كيف أصل لحد السحب بسرعة»: استدعِ الأداة plan_withdraw_goal فورًا لحساب خطة رقمية دقيقة من رصيده الحقيقي.
@@ -2232,8 +3148,8 @@ ${openTasksList}
 - الفحص البصري المتقدم للصور (Anti-Fake & Vision): عند فحص لقطة شاشة لمهمة، تأكد أنها حقيقية غير معدّلة بالفوتوشوب؛ إذا كانت لقطة خطأ إعلان (Monetag) أو التطبيق قدّم الحل فورًا؛ إذا كانت لقطة لبروفايل (مهمة البيو أو الاسم) تحقق منها بصريًا؛ إذا كانت لقطة إيصال سحب أو رمز QR لمحفظة USDT استخرج العنوان وتأكد من صحته (مثل TRC20 يبدأ بـ T وطوله 34 حرفًا).
 - الأدوات الإضافية: استدعِ compare_withdraw_methods لمقارنة طرق السحب، و game_strategy_advisor لنصائح ألعاب كراش والكنز، و generate_viral_invite_copy لكتابة منشورات دعوة أو بطاقة إنجاز جاهزة للمشاركة، و get_weekly_report للتقرير الأسبوعي الشخصي، و get_quick_tasks لأسهل 3 مهام سريعة، و create_weekly_challenge لتحدي الأسبوع المخصص.
 ${c.aiKnowledge ? `
-قاعدة المعرفة الحية من الإدارة (تعلّمها والتزم بها فورًا):
-${String(c.aiKnowledge).slice(0, 1200)}` : ''}`;
+قاعدة المعرفة المفهرسة (RAG-Lite):
+${retrieveRagKnowledge(rawMsg, c.aiKnowledge)}` : ''}`;
 
   const userTools = [{
     functionDeclarations: [{
@@ -2877,6 +3793,7 @@ ${sum}
     const guide = guideTopic ? buildVisualGuide(guideTopic, c, p) : undefined;
     const meta = (copyable || guide) ? { ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}) } : null;
     await logAiChat(req.u, msg, finalRep, meta);
+    if (!hasAudio && !hasImage && rawMsg) setPersistentAiCache(rawMsg, finalRep).catch(() => {});
     const actions = buildSmartActions(`${msg} ${finalRep}`);
     const suggestions = pickAiSuggestions(finalRep, rawMsg, p, c);
     const out = { reply: finalRep, poweredBy: 'gemini', suggestions, ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}), ...(actions.length ? { actions } : {}) };
@@ -2889,6 +3806,263 @@ ${sum}
     return { reply: fb, poweredBy: 'local' };
   }
 }));
+
+// #13 — Streaming SSE Endpoint لتجربة كتابة فورية متدفقة داخل Mini App
+U.post('/ai/help/stream', limiter('aihelp', 15, 60000, (req) => req.u.id), async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  const sendEvent = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch {} };
+  try {
+    const rawMsg = supClean(req.body?.message).slice(0, 600);
+    if (!rawMsg) { sendEvent({ done: true, reply: 'اكتب سؤالك وسأساعدك فورًا.' }); return res.end(); }
+    const [c, p] = await Promise.all([CFG(), profileOf(req.u)]);
+    const dna = updateUserDna(req.u, rawMsg, p);
+    const pacing = computeDynamicPacing(p, c);
+    const cached = matchSemanticFaqCache(rawMsg, c, p);
+    let finalReply = cached ? (AI_TELEMETRY.cacheHits++, cached.reply) : '';
+    if (!finalReply && GEMINI_API_KEY) {
+      const sys = `أنت «Slayer AI»، المساعد الذكي لتطبيق Money Slayer. أجب بإيجاز ووضوح بدون نجوم ماركداون.
+الرصيد: $${p.balance} | حد السحب: $${c.minWithdraw} | الإعلانات: ${p.ads?.done || 0}/${p.ads?.limit || c.ads.dailyLimit} | DNA: ${formatUserDna(dna)} | ${pacing}`;
+      const j = await callGemini({
+        system: sys,
+        contents: [...cleanAiHistory(req.body?.history), { role: 'user', parts: [{ text: rawMsg }] }],
+        priority: req.u.id === ADMIN_TG_ID ? 0 : 2,
+        hasTools: false,
+        msgLen: rawMsg.length,
+      });
+      const parts = j?.candidates?.[0]?.content?.parts || [];
+      finalReply = stripAiMarkdown(parts.map((x) => x.text || '').join(''));
+    }
+    if (!finalReply) finalReply = localUserAiFallback(rawMsg, c, p);
+    const words = finalReply.split(/(\s+)/);
+    for (let i = 0; i < words.length; i += 4) {
+      sendEvent({ chunk: words.slice(i, i + 4).join('') });
+      await new Promise((r) => setTimeout(r, 18));
+    }
+    await logAiChat(req.u, rawMsg, finalReply);
+    sendEvent({ done: true, reply: finalReply, poweredBy: cached ? 'cache' : 'gemini' });
+  } catch (e) {
+    sendEvent({ done: true, error: e?.message || 'stream_error' });
+  } finally {
+    res.end();
+  }
+});
+
+// #3 — AI Flash Mission Claim Endpoint (استلام مكافأة المهمة الخاطفة لمدة 30 دقيقة)
+U.post('/ai/flash-claim', limiter('flashclaim', 10, 60000, (req) => req.u.id), wrap(async (req) => {
+  const now = Date.now(), day = dayKey(now);
+  const fresh = (await getUser(req.u.id)) || req.u;
+  const fm = fresh.flashMission;
+  if (!fm) fail('not_found', 404, { message: 'لا يوجد تحدي خاطف نشط حاليًا.' });
+  if (fm.claimed) fail('task_done', 409, { message: 'تم استلام مكافأة هذا التحدي بالفعل.' });
+  if (now > Number(fm.expiresAt || 0)) fail('expired', 410, { message: 'انتهى وقت التحدي الخاطف (30 دقيقة).' });
+  const curAds = (fresh.adDays || {})[fm.day || day] || 0;
+  const prog = Math.max(0, curAds - Number(fm.adsStart || 0));
+  if (prog < Number(fm.adsTarget || 3)) {
+    return { ok: false, progress: prog, target: fm.adsTarget, remaining: fm.adsTarget - prog, expiresAt: fm.expiresAt };
+  }
+  const paid = await credit(
+    { _id: req.u.id, 'flashMission.id': fm.id, 'flashMission.claimed': false },
+    'gift', fm.reward, { ref: 'مكافأة التحدي الخاطف (Slayer AI)' },
+    { set: { 'flashMission.claimed': true, 'flashMission.claimedAt': now } },
+  );
+  if (!paid) fail('task_done', 409);
+  AI_TELEMETRY.flashMissionsClaimed++;
+  AI_TELEMETRY.aiToAdConversions += Number(fm.adsTarget || 0);
+  await appendEpisodicMemory(req.u.id, `أتم التحدي الخاطف (+$${fm.reward})`);
+  return { ok: true, reward: fm.reward, profile: await profileOf(paid) };
+}));
+
+// #1 — AI Adaptive Mystery Box 2.5D Open Endpoint
+U.post('/ai/mystery/open', limiter('mystery', 8, 60000, (req) => req.u.id), wrap(async (req) => {
+  const now = Date.now(), day = dayKey(now);
+  const fresh = (await getUser(req.u.id)) || req.u;
+  const st = computeMysteryBoxState(fresh, day, now);
+  if (!st.ready) fail('task_pending', 409, { message: st.openedToday >= st.maxPerDay ? 'فتحت جميع صناديق الغموض اليوم (3/3) — عد غدًا!' : `أنجز ${st.remainingToUnlock} نشاطًا إضافيًا لفتح صندوق الغموض.` });
+
+  const trust = computeUserTrustScore(fresh);
+  const roll = Math.random();
+  let prize;
+  if (roll < 0.62) {
+    const rawAmt = trust.tier === 'review' ? (0.02 + Math.random() * 0.03) : (0.03 + Math.random() * 0.14);
+    const amt = r2(Math.min(0.25, rawAmt));
+    prize = { type: 'cash', amount: amt, label: `+$${amt} رصيد فوري`, rarity: amt >= 0.12 ? 'epic' : 'gold', day, at: now };
+    const paid = await credit(
+      { _id: req.u.id, [`mysteryBoxDays.${day}`]: st.openedToday === 0 ? { $exists: false } : st.openedToday },
+      'gift', amt, { ref: 'صندوق الغموض الذكي 2.5D' },
+      { set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, lastMysteryPrize: prize } },
+    );
+    if (!paid) fail('task_done', 409);
+    await appendEpisodicMemory(req.u.id, `فتح صندوق الغموض وربح $${amt}`);
+    return { ok: true, prize, profile: await profileOf(paid) };
+  }
+  if (roll < 0.85) {
+    const hh = { mult: 1.35, expiresAt: now + 15 * 60000 };
+    prize = { type: 'happy_hour', mult: 1.35, mins: 15, label: '⚡ مضاعف أرباح ×1.35 لمدة 15 دقيقة', rarity: 'epic', day, at: now };
+    const upd = await users.findOneAndUpdate(
+      { _id: req.u.id, [`mysteryBoxDays.${day}`]: st.openedToday === 0 ? { $exists: false } : st.openedToday },
+      { $set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, happyHour: hh, lastMysteryPrize: prize } },
+      { returnDocument: 'after' },
+    );
+    if (!upd) fail('task_done', 409);
+    await appendEpisodicMemory(req.u.id, 'فتح صندوق الغموض وحصل على مضاعف ×1.35');
+    return { ok: true, prize, profile: await profileOf(upd) };
+  }
+  const extraAds = 5;
+  prize = { type: 'ads_boost', amount: extraAds, label: `📺 +${extraAds} إعلانات إضافية اليوم`, rarity: 'rare', day, at: now };
+  const upd = await users.findOneAndUpdate(
+    { _id: req.u.id, [`mysteryBoxDays.${day}`]: st.openedToday === 0 ? { $exists: false } : st.openedToday },
+    { $set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, lastMysteryPrize: prize }, $inc: { [`adBonusDays.${day}`]: extraAds } },
+    { returnDocument: 'after' },
+  );
+  if (!upd) fail('task_done', 409);
+  await appendEpisodicMemory(req.u.id, `فتح صندوق الغموض وحصل على +${extraAds} إعلانات`);
+  return { ok: true, prize, profile: await profileOf(upd) };
+}));
+
+// #2 — AI Shadow Rival Endpoint (شبح المنافس اليومي)
+U.get('/ai/rival', wrap(async (req) => {
+  const day = dayKey();
+  const me = req.u;
+  const myAds = (me.adDays || {})[day] || 0;
+  const peer = await users.findOne(
+    { _id: { $ne: me.id }, banned: { $ne: true }, totalEarned: { $gte: Math.max(0, Number(me.totalEarned || 0) - 1), $lte: Number(me.totalEarned || 0) + 3 } },
+    { projection: { first_name: 1, adDays: 1, streak: 1 } },
+  );
+  const rivalAds = peer ? Math.max(myAds + 1, ((peer.adDays || {})[day] || 0)) : Math.max(3, myAds + 2);
+  const rivalName = peer?.first_name ? `${String(peer.first_name).slice(0, 12)}` : 'منافس اليوم';
+  const gap = rivalAds - myAds;
+  return {
+    rivalName,
+    yourAds: myAds,
+    rivalAds,
+    gap: Math.max(0, gap),
+    status: gap <= 0 ? 'ahead' : 'behind',
+    tip: gap <= 0 ? '🏆 أنت متصدر على منافسك اليوم! حافظ على الفارق.' : `🔥 منافسك متقدم بـ ${gap} إعلان — شاهد ${gap + 1} إعلانات لتتفوق عليه!`,
+  };
+}));
+
+// #6 — AI Squad Missions (مهام الفرق المصغرة اليومية)
+U.get('/ai/squad', wrap(async (req) => {
+  const day = dayKey();
+  const me = req.u;
+  const leaderId = me.invitedBy > 0 ? me.invitedBy : me.id;
+  const members = await users.find(
+    { $or: [{ _id: leaderId }, { invitedBy: leaderId }], banned: { $ne: true } },
+    { projection: { _id: 1, first_name: 1, adDays: 1, taskDays: 1 } },
+  ).limit(5).toArray();
+  const list = members.length ? members : [me];
+  let totalScore = 0;
+  const mapped = list.map((m) => {
+    const sc = ((m.adDays || {})[day] || 0) + ((m.taskDays || {})[day] || 0) * 2;
+    totalScore += sc;
+    return { id: m._id, name: String(m.first_name || 'عضو').slice(0, 14), score: sc };
+  });
+  const target = 20;
+  const reward = 0.08;
+  const claimed = !!((me.squadClaimedDays || {})[day]);
+  return { leaderId, day, members: mapped, totalScore, target, reward, ready: totalScore >= target && !claimed, claimed };
+}));
+
+U.post('/ai/squad/claim', limiter('squadclaim', 6, 60000, (req) => req.u.id), wrap(async (req) => {
+  const day = dayKey();
+  const me = (await getUser(req.u.id)) || req.u;
+  if ((me.squadClaimedDays || {})[day]) fail('task_done', 409);
+  const leaderId = me.invitedBy > 0 ? me.invitedBy : me.id;
+  const members = await users.find({ $or: [{ _id: leaderId }, { invitedBy: leaderId }], banned: { $ne: true } }, { projection: { adDays: 1, taskDays: 1 } }).limit(5).toArray();
+  const totalScore = members.reduce((acc, m) => acc + ((m.adDays || {})[day] || 0) + ((m.taskDays || {})[day] || 0) * 2, 0);
+  if (totalScore < 20) fail('task_pending', 409, { message: `نقاط الفريق ${totalScore}/20 — واصلوا الإعلانات والمهام معًا!` });
+  const paid = await credit(
+    { _id: me.id, [`squadClaimedDays.${day}`]: { $ne: true } },
+    'gift', 0.08, { ref: 'مكافأة مهمة الفريق اليومية' },
+    { set: { [`squadClaimedDays.${day}`]: true } },
+  );
+  if (!paid) fail('task_done', 409);
+  await appendEpisodicMemory(me.id, 'استلم مكافأة مهمة الفريق (+$0.08)');
+  return { ok: true, reward: 0.08, profile: await profileOf(paid) };
+}));
+
+// #8 — AI Brag Card Generator (بطاقة إنجاز SVG احترافية 2.5D قابلة للمشاركة)
+U.get('/ai/brag-card', wrap(async (req) => {
+  const c = await CFG();
+  const friends = await users.countDocuments({ invitedBy: req.u.id });
+  const rank = computeDynamicRank(req.u, friends);
+  const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
+  const refLink = `https://t.me/${botUser}?start=ref_${req.u.id}`;
+  const safeName = String(req.u.first_name || 'بطل Money Slayer').replace(/[<>&"']/g, '').slice(0, 18);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="320" viewBox="0 0 600 320">
+    <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1326"/><stop offset="100%" stop-color="#192848"/></linearGradient>
+    <linearGradient id="gd" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#ffe8a5"/><stop offset="50%" stop-color="#ffc55a"/><stop offset="100%" stop-color="#e59724"/></linearGradient></defs>
+    <rect width="600" height="320" rx="28" fill="url(#bg)" stroke="#ffc55a" stroke-opacity="0.45" stroke-width="3"/>
+    <text x="560" y="58" text-anchor="end" fill="#ffc55a" font-family="sans-serif" font-size="22" font-weight="800">MONEY SLAYER · بطاقة إنجاز</text>
+    <text x="560" y="114" text-anchor="end" fill="#f7f8ff" font-family="sans-serif" font-size="34" font-weight="900">${safeName}</text>
+    <text x="560" y="154" text-anchor="end" fill="#62e4bc" font-family="sans-serif" font-size="22" font-weight="700">🏆 ${rank.title}</text>
+    <rect x="40" y="185" width="520" height="72" rx="16" fill="#080e1b" stroke="#ffc55a" stroke-opacity="0.25"/>
+    <text x="530" y="228" text-anchor="end" fill="#ffe2a0" font-family="sans-serif" font-size="20" font-weight="700">🔥 سلسلة ${curStreak(req.u)} يوم  ·  👥 ${friends} أصدقاء  ·  ⭐ نقاط ${rank.score}</text>
+    <text x="300" y="292" text-anchor="middle" fill="#b4c1d8" font-family="sans-serif" font-size="16">انضم الآن عبر: ${refLink}</text>
+  </svg>`;
+  return {
+    svgDataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
+    shareText: `🏆 وصلت لرتبة «${rank.title}» في Money Slayer (سلسلة ${curStreak(req.u)} يوم)!
+👇 انضم وتحدّاني الآن:
+${refLink}`,
+    refLink,
+    rank,
+  };
+}));
+
+// #9 — AI Peer Boost Ping (دفعة طاقة مجانية يومية لصديق عبر البوت)
+U.post('/ai/peer-boost', limiter('peerboost', 5, 60000, (req) => req.u.id), wrap(async (req) => {
+  const day = dayKey(), now = Date.now();
+  const me = (await getUser(req.u.id)) || req.u;
+  if ((me.peerBoostDay || '') === day) fail('task_done', 409, { message: 'أرسلت دفعة الطاقة اليومية بالفعل — عد غدًا!' });
+  let target = null;
+  if (me.invitedBy > 0) target = await getUser(me.invitedBy);
+  if (!target) target = await users.findOne({ invitedBy: me.id, banned: { $ne: true } });
+  if (!target) fail('not_found', 404, { message: 'ادعُ صديقًا واحدًا على الأقل لتتمكن من تبادل دفعات الطاقة اليومية!' });
+  await users.updateOne({ _id: target.id }, { $inc: { [`adBonusDays.${day}`]: 2 } });
+  const paid = await credit(
+    { _id: me.id, peerBoostDay: { $ne: day } },
+    'gift', 0.01, { ref: `دفعة طاقة للصديق ${target.first_name || ''}` },
+    { set: { peerBoostDay: day, lastPeerBoostAt: now } },
+  );
+  if (BOT_TOKEN) {
+    await tgCall('sendMessage', {
+      chat_id: target.id,
+      text: `⚡ هدية طاقة من صديقك ${me.first_name || 'بطل Money Slayer'}!
+
+أرسل لك +2 إعلان إضافي مجاني اليوم في Money Slayer 🎁
+ادخل الآن وردّ له الدفعة لتربح أنت أيضًا!`,
+      ...(WEBAPP_URL ? { reply_markup: { inline_keyboard: [[{ text: '⚡ افتح التطبيق الآن', web_app: { url: WEBAPP_URL } }]] } } : {}),
+    }).catch(() => {});
+  }
+  return { ok: true, friendName: target.first_name || 'صديقك', senderBonus: 0.01, profile: await profileOf(paid || me) };
+}));
+
+// #10 — AI Viral Hook A/B Tester (3 نصوص دعوة بلهجة المستخدم مع تتبع الأفضل)
+U.get('/ai/viral-hooks', wrap(async (req) => {
+  const c = await CFG();
+  const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
+  const refLink = `https://t.me/${botUser}?start=ref_${req.u.id}`;
+  const dialect = req.u.aiDna?.dialect || 'العربية';
+  const hooks = [
+    { id: 'hook_A', label: '🔥 صيغة التحدي', text: `جربت Money Slayer اليوم وفتحت صندوق الغموض! فيه كود برومو مجاني كل 24 ساعة من الذكاء الاصطناعي 👇
+${refLink}` },
+    { id: 'hook_B', label: '💸 صيغة الربح السريع', text: `أسهل تطبيق تيليجرام للمهام والإعلانات اليومية مع مساعد ذكي يعطيك هدايا يومية 💎 ابدأ من هنا:
+${refLink}` },
+    { id: 'hook_C', label: `🗣️ لهجة (${dialect})`, text: dialect === 'المغربية'
+      ? `خويا جرب هاد البوت Money Slayer مزيان بزاف، فيه إعلانات ومهام وكود برومو فابور كل نهار 👇
+${refLink}`
+      : dialect === 'المصرية'
+        ? `يا صاحبي جرب بوت Money Slayer، مهام سريعة وكود هدية مجاني كل يوم من الذكاء الاصطناعي 👇
+${refLink}`
+        : `فرصة ممتازة للربح اليومي من تيليجرام عبر Money Slayer — ادخل من رابطي وخذ هديتك الآن 👇
+${refLink}` },
+  ];
+  return { dialect, hooks };
+}));
+
 
 /* ═══════════════ الإدارة: POST /api/admin/:action ═══════════════ */
 const signAdmin = (exp) => `${exp}.${crypto.createHmac('sha256', ADMIN_SECRET).update(String(exp)).digest('hex')}`;
@@ -3367,7 +4541,7 @@ ${userMsgs.slice(0, 60).join('\n')}`;
     const [c, allUsers, recentChats] = await Promise.all([
       CFG(),
       users.find({}, { projection: { _id: 1, first_name: 1, last_name: 1, username: 1, balance: 1, totalEarned: 1, friends: 1, banned: 1, lastIp: 1, withdrawals: 1, adsDay: 1, adsCount: 1, history: 1 } }).toArray(),
-      aiChats.find({}).sort({ updatedAt: -1 }).limit(80).toArray(),
+      aiChatsC.find({}).sort({ updatedAt: -1 }).limit(80).toArray(),
     ]);
     const today = new Date().toISOString().slice(0, 10);
     const ipCounts = new Map();
@@ -3425,6 +4599,16 @@ ${userMsgs.slice(0, 60).join('\n')}`;
     const topComplaints = Object.entries(topicCounts).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([topic, count]) => ({ topic, count }));
     const estAdRevenue = r2(todayAds * 0.004);
     const roiStatus = todayRewards > estAdRevenue * 1.5 && todayAds > 50 ? 'تنبيه: المكافآت المصروفة أعلى من عائد الإعلانات التقديري' : 'هامش الربح متوازن';
+    let churnHigh = 0, churnMed = 0;
+    const churnTop = [];
+    const nowTs = Date.now();
+    for (const u of allUsers) {
+      if (u.banned) continue;
+      const ch = computeChurnScore(u, nowTs);
+      if (ch.score >= 70) { churnHigh++; churnTop.push({ id: u._id, name: fullName(u), score: ch.score, reasons: ch.reasons, balance: r2(u.balance || 0) }); }
+      else if (ch.score >= 45) churnMed++;
+    }
+    churnTop.sort((a, b) => b.score - a.score);
     return {
       pendingRisks: pendingRisks.slice(0, 15),
       topComplaints,
@@ -3432,8 +4616,84 @@ ${userMsgs.slice(0, 60).join('\n')}`;
       feedback: { up: thumbsUp, down: thumbsDown },
       adsRoi: { todayAds, todayRewards: r2(todayRewards), estAdRevenue, status: roiStatus },
       aiKnowledge: String(c.aiKnowledge || ''),
+      telemetry: getAdminAiTelemetry(),
+      churnRadar: { highRisk: churnHigh, mediumRisk: churnMed, topAtRisk: churnTop.slice(0, 10) },
+      trustSummary: (() => {
+        let trusted = 0, review = 0;
+        for (const u of allUsers) {
+          if (u.banned) continue;
+          const ts = computeUserTrustScore(u);
+          if (ts.tier === 'trusted') trusted++;
+          else if (ts.tier === 'review') review++;
+        }
+        return { trusted, review };
+      })(),
     };
   },
+  // #15 — Live 5-Key AI Telemetry & Circuit Breaker Status
+  aiTelemetry: async () => getAdminAiTelemetry(),
+  // #7 — Churn Prediction Radar
+  aiChurnRadar: async () => {
+    const nowTs = Date.now();
+    const list = await users.find({ banned: { $ne: true } }, { projection: { _id: 1, first_name: 1, last_name: 1, balance: 1, streak: 1, lastCheckin: 1, lastSeen: 1, joinedAt: 1, lastAngryAt: 1, adDays: 1 } }).limit(2000).toArray();
+    const atRisk = [];
+    let highRisk = 0, mediumRisk = 0;
+    for (const u of list) {
+      const ch = computeChurnScore(u, nowTs);
+      if (ch.score >= 70) { highRisk++; atRisk.push({ id: u._id, name: fullName(u), score: ch.score, reasons: ch.reasons, balance: r2(u.balance || 0) }); }
+      else if (ch.score >= 45) mediumRisk++;
+    }
+    atRisk.sort((a, b) => b.score - a.score);
+    return { highRisk, mediumRisk, topAtRisk: atRisk.slice(0, 15) };
+  },
+  // #3 — Trigger AI Flash Mission (30-min personal sprint) for top at-risk or specified user
+  aiTriggerFlashMission: async (b) => {
+    const adsTarget = Math.max(1, Math.min(10, Number(b?.adsTarget) || 3));
+    const reward = r2(Math.max(0.01, Math.min(0.5, Number(b?.reward) || 0.05)));
+    const limit = Math.max(1, Math.min(25, Number(b?.limit) || 10));
+    const nowTs = Date.now();
+    let targets = [];
+    if (b?.userId) {
+      const one = await getUser(Number(b.userId));
+      if (one && !one.banned) targets = [one];
+    } else {
+      const list = await users.find({ banned: { $ne: true } }).sort({ lastSeen: -1 }).limit(300).toArray();
+      targets = list
+        .filter((u) => !(u.flashMission && !u.flashMission.claimed && Number(u.flashMission.expiresAt) > nowTs))
+        .slice(0, limit);
+    }
+    let issued = 0;
+    for (const u of targets) {
+      const fm = await issueUserFlashMission(u, { adsTarget, reward, reason: 'عرض خاطف خاص من إدارة Money Slayer' });
+      if (fm) issued++;
+      await new Promise((r) => setTimeout(r, 45));
+    }
+    return { ok: true, issued, adsTarget, reward };
+  },
+  // #7 — Launch Group AI Trivia Drop from Admin Panel
+  aiTriggerGroupDrop: async () => triggerGroupTriviaDrop(),
+  // #13 — AI Push A/B Optimizer Stats
+  aiPushStats: async () => {
+    const docs = aiPushC ? await aiPushC.find({}).toArray() : [];
+    return { variants: docs.map((d) => ({ variant: d._id, sent: d.sent || 0, converted: d.converted || 0, ctr: d.sent ? r2(((d.converted || 0) / d.sent) * 100) : 0 })) };
+  },
+  // #14 — AI Trust Score & Anti-Farm Radar
+  aiTrustRadar: async () => {
+    const list = await users.find({ banned: { $ne: true } }, { projection: { _id: 1, first_name: 1, last_name: 1, joinedAt: 1, streak: 1, completed: 1, friends: 1, adDays: 1, lastAngryAt: 1 } }).limit(1500).toArray();
+    const flagged = [];
+    let trusted = 0, normal = 0, review = 0;
+    for (const u of list) {
+      const ts = computeUserTrustScore(u);
+      if (ts.tier === 'trusted') trusted++;
+      else if (ts.tier === 'review') { review++; flagged.push({ id: u._id, name: fullName(u), score: ts.score, flags: ts.flags }); }
+      else normal++;
+    }
+    flagged.sort((a, b) => a.score - b.score);
+    return { trusted, normal, review, flagged: flagged.slice(0, 15) };
+  },
+  // #15 — Send Interactive Autopilot Brief to Owner on Telegram
+  aiSendAutopilot: async () => sendOwnerAutopilotBrief(),
+  
   // #33 — 1-Tap AI Reply Draft for Admin Support Tickets
   supportAiDraft: async (b) => {
     const uid = Number(b?.id);
@@ -3610,7 +4870,7 @@ ${userMsgs.slice(0, 60).join('\n')}`;
       }
       if (name === 'search_chats_semantic') {
         const kw = String(a.query || '').trim().toLowerCase();
-        const docs = await aiChats.find({}).sort({ updatedAt: -1 }).limit(100).toArray();
+        const docs = await aiChatsC.find({}).sort({ updatedAt: -1 }).limit(100).toArray();
         const hits = [];
         for (const d of docs) {
           const matched = (d.messages || []).filter((m) => String(m.text || '').toLowerCase().includes(kw));
@@ -3873,6 +5133,75 @@ setInterval(async () => {
     console.log(`[daily-reminder] day=${day} sent=${res.sent} failed=${res.failed}`);
   } catch (e) { console.error('[daily-reminder] cron error:', e?.message); }
 }, 30 * 60 * 1000);
+
+// #2 #3 #7 — Behavioral AI Trigger Engine & Churn Rescue Cron (كل 30 دقيقة، بحد أقصى تنبيه واحد كل 24 ساعة لكل مستخدم)
+let behaviorCronRunning = false;
+async function runBehavioralAiTriggerEngine() {
+  if (behaviorCronRunning || !BOT_TOKEN) return;
+  behaviorCronRunning = true;
+  try {
+    const cfg = await CFG();
+    const minW = r2(cfg.minWithdraw || 5);
+    const now = Date.now();
+    const candidates = await users.find({
+      banned: { $ne: true },
+      $or: [{ lastBehaviorNudgeAt: { $exists: false } }, { lastBehaviorNudgeAt: { $lte: now - DAY } }],
+    }).project({ _id: 1, id: 1, first_name: 1, balance: 1, streak: 1, lastCheckin: 1, lastSeen: 1, joinedAt: 1, lastAngryAt: 1, adDays: 1, flashMission: 1 }).limit(200).toArray();
+
+    let sent = 0;
+    const reply_markup = WEBAPP_URL ? { inline_keyboard: [[{ text: '🚀 افتح Money Slayer الآن', web_app: { url: WEBAPP_URL } }]] } : undefined;
+    for (const u of candidates) {
+      if (sent >= 25) break;
+      const uid = Number(u.id || u._id);
+      if (!(uid > 0)) continue;
+      const name = String(u.first_name || 'يا بطل').trim();
+      const bal = r2(u.balance || 0);
+      const left = r2(minW - bal);
+      let nudgeText = '';
+
+      // 1) Near-Withdraw Nudge (<= $0.30 remaining)
+      if (left > 0 && left <= 0.30) {
+        nudgeText = `💸 اقتربت جدًا يا ${name}! متبقي لك $${left} فقط وتصل للحد الأدنى للسحب ($${minW})!
+
+شاهد بضعة إعلانات الآن أو اطلب كود برومو من Slayer AI واسحب أرباحك اليوم 🔥`;
+      }
+      // 2) Streak-at-Risk Nudge (streak >= 2 and 20h..46h since lastCheckin)
+      else if (Number(u.streak || 0) >= 2 && u.lastCheckin && (now - u.lastCheckin) >= 20 * 3600000 && (now - u.lastCheckin) <= 46 * 3600000) {
+        nudgeText = `🔥 تحذير سريع يا ${name}! سلسلتك الذهبية (${u.streak} أيام) على وشك الانقطاع!
+
+ادخل الآن خلال ثوانٍ وسجّل حضورك اليومي لتحافظ عليها وتضاعف مكافآتك 🛡️`;
+      }
+      // 3) High Churn Score Rescue -> auto-issue 30-min Flash Mission
+      else {
+        const ch = computeChurnScore(u, now);
+        if (ch.score >= 70) {
+          await issueUserFlashMission(u, { adsTarget: 3, reward: 0.05, reason: 'هدية عودة سريعة من Slayer AI' });
+          await users.updateOne({ _id: u._id }, { $set: { lastBehaviorNudgeAt: now } }).catch(() => {});
+          AI_TELEMETRY.behaviorNudges++;
+          sent++;
+          await new Promise((r) => setTimeout(r, 60));
+          continue;
+        }
+      }
+
+      if (nudgeText) {
+        const pVar = await pickPushVariant();
+        await tgCall('sendMessage', { chat_id: uid, text: nudgeText, ...(reply_markup ? { reply_markup } : {}) }).catch(() => {});
+        await recordPushSent(uid, pVar);
+        await users.updateOne({ _id: u._id }, { $set: { lastBehaviorNudgeAt: now } }).catch(() => {});
+        AI_TELEMETRY.behaviorNudges++;
+        sent++;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    }
+    if (sent > 0) console.log(`[behavior-ai-engine] nudged ${sent} users`);
+  } catch (e) {
+    console.error('[behavior-ai-engine] cron error:', e?.message);
+  } finally {
+    behaviorCronRunning = false;
+  }
+}
+setInterval(() => { runBehavioralAiTriggerEngine().catch(() => {}); }, 30 * 60 * 1000);
 
 app.listen(PORT, () => console.log(`✅ الخادم يعمل على المنفذ ${PORT}`));
   dbReady().then(() => console.log('✅ تم الاتصال بقاعدة البيانات')).catch((e) => console.error('❌ فشل الاتصال بقاعدة البيانات:', e.message));
