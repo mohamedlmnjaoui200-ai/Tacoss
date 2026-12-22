@@ -618,34 +618,235 @@ const tgCall = async (method, body) => {
 async function setupWebhook(base) {
   const url = `${base}/telegram/webhook`;
   const r = await tgCall('setWebhook', { url, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query'] }).catch((e) => ({ ok: false, description: e.message }));
+  await configureBotUi();
   const i = await tgCall('getWebhookInfo').catch(() => null);
   return { success: !!r.ok, webhook_url: url, telegram: r, info: i && i.result ? { url: i.result.url, pending: i.result.pending_update_count, last_error: i.result.last_error_message || null } : null };
 }
 
+async function configureBotUi() {
+  if (!BOT_TOKEN) return;
+  if (FRONTEND_URL) {
+    await tgCall('setChatMenuButton', {
+      menu_button: { type: 'web_app', text: 'Open Money Slayer', web_app: { url: FRONTEND_URL } },
+    }).catch(() => {});
+  }
+  await tgCall('setMyCommands', {
+    commands: [
+      { command: 'start', description: 'بدء Money Slayer وعرض القائمة' },
+      { command: 'profile', description: 'عرض رصيدي وإحصائيات ملفي' },
+      { command: 'withdraw', description: 'السحب وجميع طرق السحب المتاحة' },
+      { command: 'invite', description: 'رابط الدعوة وربح الأصدقاء' },
+    ],
+  }).catch(() => {});
+}
+
 async function ensureWebhook() { // يُسجَّل مرة واحدة فقط ما لم يتغير الرابط أو السر
   if (!BOT_TOKEN || !PUBLIC_URL || !WEBHOOK_SECRET) return;
-  const sig = crypto.createHash('sha256').update(`${PUBLIC_URL}|${WEBHOOK_SECRET}|v3_autopilot_group`).digest('hex');
+  const sig = crypto.createHash('sha256').update(`${PUBLIC_URL}|${WEBHOOK_SECRET}|${FRONTEND_URL}|v5_bot_withdraw_menu`).digest('hex');
   const m = await metaC.findOne({ _id: 'webhook' });
   if (m && m.sig === sig) return;
   const j = await tgCall('setWebhook', { url: `${PUBLIC_URL}/telegram/webhook`, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query'] });
-  console.log(j.ok ? '✅ تم تسجيل webhook البوت (message + inline_query)' : `⚠️  فشل تسجيل webhook: ${j.description}`);
+  await configureBotUi();
+  console.log(j.ok ? '✅ تم تسجيل webhook البوت وأزرار القائمة' : `⚠️  فشل تسجيل webhook: ${j.description}`);
   if (j.ok) await metaC.updateOne({ _id: 'webhook' }, { $set: { sig } }, { upsert: true });
 }
 
+function mainBotKeyboard() {
+  const rows = [];
+  if (FRONTEND_URL) {
+    rows.push([{ text: '💎 افتح Money Slayer', web_app: { url: FRONTEND_URL } }]);
+  }
+  rows.push([
+    { text: '👤 ملفي', callback_data: 'bot_profile' },
+    { text: '💳 السحب', callback_data: 'bot_withdraw' },
+  ]);
+  rows.push([
+    { text: '👥 ادعُ أصدقاءك', callback_data: 'bot_invite' },
+  ]);
+  const social = [];
+  if (CHANNEL_URL) social.push({ text: '📢 القناة', url: CHANNEL_URL });
+  if (GROUP_URL) social.push({ text: '💬 المجموعة', url: GROUP_URL });
+  if (social.length) rows.push(social);
+  return { inline_keyboard: rows };
+}
+
 async function sendWelcome(chatId) {
-  // رسالة الترحيب تُرسل لكل من يضغط /start (عبر الـ webhook، دون polling حتى لا يتعارض مع الاستضافة serverless)
-  const welcomeText = `*✅ اهلا وسهلا بك في تطبيق Money Slayer للربح من المنزل بدون مجهود وبسهولة تامة ونطلق على مشروعنا " مملكة الربح السريع " اضغط هنا على اربح الان الموجودة في الاسفل واكسب 👇💎*`;
+  // رسالة الترحيب تُرسل لكل من يضغط /start
+  const welcomeText = [
+    '💎 أهلاً بك في Money Slayer!',
+    '',
+    'اجمع أرباحك كل يوم واسحبها بعملة USDT أو إلى حسابك البنكي.',
+    '',
+    '📅 سجّل حضورك يومياً وزِد سلسلتك',
+    '✅ أنجز مهاماً سريعة وإعلانات وتحديات يومية',
+    '🎮 العب الألعاب (الصاروخ وصندوق الكنز)',
+    '👥 ادعُ أصدقاءك واربح معهم',
+    '',
+    'اضغط افتح Money Slayer للبدء.',
+  ].join('\n');
   await tgCall('sendMessage', {
     chat_id: chatId,
     text: welcomeText,
-    parse_mode: 'Markdown',
-    reply_markup: {
-      inline_keyboard: [
-        [{ text: 'اربح الان 💸', web_app: { url: FRONTEND_URL } }],          // فتح التطبيق
-        [{ text: 'اشترك في قناتنا 💎', url: CHANNEL_URL }],                  // القناة
-        [{ text: 'انضم لمجموعتنا على تلجرام 💡', url: GROUP_URL }],         // المجموعة
-      ],
-    },
+    reply_markup: mainBotKeyboard(),
+  });
+}
+
+async function sendBotProfile(chatId, from) {
+  const uid = Number(from?.id || chatId);
+  let u = uid > 0 ? await getUser(uid).catch(() => null) : null;
+  if (!u && from) {
+    try { u = await registerUser(from, '', { fromBot: true }); } catch {}
+  }
+  const friendsCount = uid > 0 ? await users.countDocuments({ invitedBy: uid }).catch(() => 0) : 0;
+  const name = u ? fullName(u) : (from?.first_name || 'صديقي');
+  const bal = r2(u?.balance || 0).toFixed(2);
+  const earned = r2(u?.totalEarned || 0).toFixed(2);
+  const streak = u ? curStreak(u) : 0;
+  const refEarned = r2(u?.referralEarnings || 0).toFixed(2);
+  const text = [
+    `👤 ${name} · Money Slayer`,
+    '',
+    `💎 الرصيد: $${bal} (USDT)`,
+    `📈 إجمالي الأرباح: $${earned}`,
+    `🔥 السلسلة: ${streak} أيام`,
+    `👥 الأصدقاء: ${friendsCount} · ربحت منهم $${refEarned}`,
+  ].join('\n');
+  const rows = [];
+  if (FRONTEND_URL) {
+    rows.push([{ text: '💎 افتح Money Slayer', web_app: { url: FRONTEND_URL } }]);
+  }
+  rows.push([
+    { text: '👤 ملفي', callback_data: 'bot_profile' },
+    { text: '💳 السحب', callback_data: 'bot_withdraw' },
+  ]);
+  rows.push([
+    { text: '👥 ادعُ أصدقاءك', callback_data: 'bot_invite' },
+  ]);
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendBotInvite(chatId, from) {
+  const uid = Number(from?.id || chatId);
+  const c = await CFG().catch(() => ({}));
+  const botUser = String(c.botUsername || 'Moneyslayer1_bot').replace(/^@/, '');
+  const refReward = r2(c.referralReward || 0.30).toFixed(2);
+  const refLink = `https://t.me/${botUser}?start=ref_${uid}`;
+  const proInviteText = [
+    '💎 فرصة ربح يومي حقيقية عبر تيليجرام — Money Slayer!',
+    '',
+    '✅ حضور يومي ومكافآت تصاعدية',
+    '⚡ مهام سريعة وإعلانات وألعاب ممتعة',
+    '💳 سحب سريع عبر USDT وTON وBinance Pay والتحويل البنكي',
+    '',
+    '🎁 سجّل من رابطي الآن واستلم هدية الترحيب فوراً:',
+  ].join('\n');
+  const tgShareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent(proInviteText)}`;
+  const waShareUrl = `https://wa.me/?text=${encodeURIComponent(`${proInviteText}\n${refLink}`)}`;
+  const fbShareUrl = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(refLink)}&quote=${encodeURIComponent(proInviteText)}`;
+  const text = [
+    '👥 ادعُ أصدقاءك إلى Money Slayer',
+    '',
+    `تحصل على +$${refReward} عن كل صديق ينضم ويبدأ نشاطه داخل التطبيق، بالإضافة إلى مكافآت المراحل عند دعوة المزيد من الأصدقاء.`,
+    '',
+    'رابطك يفتح Money Slayer مباشرة:',
+    refLink,
+    '',
+    '👇 اختر المنصة لمشاركة رابطك مع النص الاحترافي الجاهز:',
+  ].join('\n');
+  const rows = [
+    [{ text: '✈️ مشاركة عبر تيليجرام', url: tgShareUrl }],
+    [
+      { text: '💬 واتساب', url: waShareUrl },
+      { text: '📘 فيسبوك', url: fbShareUrl },
+    ],
+  ];
+  if (FRONTEND_URL) {
+    rows.push([{ text: '💎 افتح Money Slayer', web_app: { url: FRONTEND_URL } }]);
+  }
+  rows.push([
+    { text: '👤 ملفي', callback_data: 'bot_profile' },
+    { text: '💳 السحب', callback_data: 'bot_withdraw' },
+  ]);
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendBotWithdraw(chatId, from) {
+  const uid = Number(from?.id || chatId);
+  const [c, u] = await Promise.all([
+    CFG().catch(() => DEFAULT_CONFIG),
+    uid > 0 ? getUser(uid).catch(() => null) : null,
+  ]);
+  const bal = r2(u?.balance || 0);
+  const minWd = r2(c.minWithdraw || 5);
+  const methods = Array.isArray(c.methods) && c.methods.length ? c.methods : DEFAULT_CONFIG.methods;
+  const etaAr = (e) => (e === 'instant' ? 'فوري' : e === '1h' ? 'خلال ساعة' : e === '24h' ? 'خلال 24 ساعة' : 'سريع');
+  const iconAr = (ic) => ({
+    ton: '💎',
+    usdt: '💵',
+    usdt2: '💵',
+    usdt3: '💵',
+    binance: '🟡',
+    payeer: '🅿️',
+    bank: '🏦',
+  }[ic] || '💳');
+
+  const methodLines = methods.map((m) => {
+    const mMin = r2(m.min ?? minWd);
+    const feeTxt = Number(m.fee) > 0 ? `رسوم $${r2(m.fee)}` : 'بدون رسوم';
+    const sub = m.sub ? ` (${m.sub})` : '';
+    return `${iconAr(m.icon)} ${m.name}${sub} — الحد الأدنى $${mMin} · ${feeTxt} · ${etaAr(m.eta)}`;
+  });
+
+  // إضافة التحويل البنكي إن لم يكن مدرجاً ضمن القائمة
+  if (!methods.some((m) => m.id === 'bank' || m.icon === 'bank')) {
+    methodLines.push(`🏦 التحويل البنكي (IBAN) — المغرب، السعودية، مصر، الإمارات، الجزائر، تونس وباقي الدول · الحد الأدنى $${minWd}`);
+  }
+
+  const readyLine = bal >= minWd
+    ? '✅ رصيدك جاهز للسحب الآن! افتح المحفظة وقدّم طلبك.'
+    : `⏳ يتبقى لك $${r2(minWd - bal).toFixed(2)} للوصول إلى الحد الأدنى للسحب ($${minWd}).`;
+
+  const wds = Array.isArray(u?.withdrawals) ? u.withdrawals : [];
+  const lastWd = wds.length ? wds[0] : null;
+  const stMap = { pending: 'قيد المراجعة ⏳', approved: 'تم التحويل ✅', paid: 'تم التحويل ✅', rejected: 'مرفوض ❌' };
+  const lastLine = lastWd
+    ? `\n🧾 آخر طلب سحب: $${r2(lastWd.amount || 0).toFixed(2)} (${stMap[lastWd.status] || lastWd.status})`
+    : '';
+
+  const text = [
+    '💳 السحب وطرق السحب المتاحة في Money Slayer',
+    '',
+    `💰 رصيدك الحالي: $${bal.toFixed(2)}`,
+    readyLine + lastLine,
+    '',
+    '📋 جميع طرق السحب المدعومة:',
+    ...methodLines,
+    '',
+    'اضغط الزر بالأسفل لفتح المحفظة وسحب أرباحك مباشرة.',
+  ].join('\n');
+
+  const rows = [];
+  if (FRONTEND_URL) {
+    rows.push([{ text: '💸 افتح المحفظة واسحب الآن', web_app: { url: FRONTEND_URL } }]);
+  }
+  rows.push([
+    { text: '👤 ملفي', callback_data: 'bot_profile' },
+    { text: '👥 ادعُ أصدقاءك', callback_data: 'bot_invite' },
+  ]);
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    reply_markup: { inline_keyboard: rows },
   });
 }
 
@@ -711,7 +912,22 @@ ${refLink}`,
 
 async function handleUpdate(up) {
   if (up && up.callback_query) {
-    return handleOwnerAutopilotCallback(up.callback_query);
+    const cb = up.callback_query;
+    const cbData = String(cb.data || '');
+    const cbChatId = cb.message?.chat?.id || cb.from?.id;
+    if (cbData === 'bot_profile' && cbChatId) {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return sendBotProfile(cbChatId, cb.from);
+    }
+    if (cbData === 'bot_invite' && cbChatId) {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return sendBotInvite(cbChatId, cb.from);
+    }
+    if (cbData === 'bot_withdraw' && cbChatId) {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      return sendBotWithdraw(cbChatId, cb.from);
+    }
+    return handleOwnerAutopilotCallback(cb);
   }
   if (up && up.inline_query) {
     return handleInlineQuery(up.inline_query);
@@ -729,6 +945,15 @@ async function handleUpdate(up) {
     // ضغط Start ينشئ الحساب فقط ويحفظ المُحيل مؤجَّلًا (pendingRef) — لا مكافأة إحالة حتى يفتح المستخدم التطبيق فعلًا
     try { await registerUser(m.from, t[1], { fromBot: true }); } catch (e) { console.error('start-register:', e.message); }
     return sendWelcome(m.chat.id);
+  }
+  if (/^\/profile(?:@\w+)?$/i.test(txt)) {
+    return sendBotProfile(m.chat.id, m.from);
+  }
+  if (/^\/invite(?:@\w+)?$/i.test(txt)) {
+    return sendBotInvite(m.chat.id, m.from);
+  }
+  if (/^\/withdraw(?:@\w+)?$/i.test(txt)) {
+    return sendBotWithdraw(m.chat.id, m.from);
   }
   // #1 — Native Telegram AI Bridge: الرد المباشر عبر Slayer AI على الرسائل النصية والصوتية والصور داخل محادثة البوت
   if (txt || m.voice || m.photo) {
