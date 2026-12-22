@@ -1918,11 +1918,11 @@ const REWARD_TYPE_META = {
   chest: { label: 'صندوق المكافآت', kind: 'chest' },
   mystery: { label: 'صندوق الغموض', kind: 'chest' },
   squad: { label: 'مهمة الفريق', kind: 'task' },
-  treasure: { label: 'كنز الخريطة', kind: 'game' },
-  crash: { label: 'لعبة الصاروخ', kind: 'game' },
-  welcome: { label: 'هدية الترحيب', kind: 'chest' },
-  mining: { label: 'أرباح التعدين (+2%)', kind: 'chest' },
-  bonus: { label: 'مكافأة خاصة', kind: 'chest' },
+  welcome: { label: 'هدية الترحيب', kind: 'gift' },
+  gift: { label: 'هدية خاصة', kind: 'gift' },
+  mining: { label: 'ربح التعدين', kind: 'mining_profit' },
+  mining_profit: { label: 'ربح التعدين', kind: 'mining_profit' },
+  bonus: { label: 'مكافأة خاصة', kind: 'reward' },
 };
 
 U.get('/rewards/live', limiter('liverewards', 40, 60000, (req) => req.u.id), wrap(async () => {
@@ -1930,11 +1930,18 @@ U.get('/rewards/live', limiter('liverewards', 40, 60000, (req) => req.u.id), wra
   if (_liveRewardsCache.items.length && now - _liveRewardsCache.at < 15000) {
     return { items: _liveRewardsCache.items, now };
   }
+  const since = now - DAY;
   const rows = await users.aggregate([
     { $match: { banned: { $ne: true }, 'history.0': { $exists: true } } },
-    { $project: { id: 1, first_name: 1, h: { $slice: ['$history', 6] } } },
+    { $project: { id: 1, first_name: 1, h: { $slice: ['$history', 10] } } },
     { $unwind: '$h' },
-    { $match: { 'h.amount': { $gt: 0 }, 'h.type': { $nin: ['withdraw', 'withdrawal', 'admin', 'clawback', 'refund'] } } },
+    {
+      $match: {
+        'h.amount': { $gt: 0 },
+        'h.at': { $gte: since },
+        'h.type': { $nin: ['withdraw', 'withdrawal', 'admin', 'clawback', 'refund', 'mining_hold', 'mining_return', 'crash', 'crash_bet', 'crash_win', 'treasure', 'treasure_bet', 'treasure_win', 'game', 'bet'] },
+      },
+    },
     { $sort: { 'h.at': -1 } },
     { $limit: 20 },
   ]).toArray().catch(() => []);
@@ -1962,6 +1969,9 @@ const MINING_ADS_REQ = 30;
 const MINING_RATE = 0.02;
 const MINING_DURATION_MS = 24 * 3600000;
 
+const miningProfitFor = (bal) => Math.round(Math.round(Number(bal || 0) * 100) * 2 / 100) / 100;
+const miningAdsOf = (u) => Math.max(0, Number((u?.adDays || {})[dayKey()] || 0));
+
 async function settleMiningIfReady(uid) {
   const now = Date.now();
   const prev = await users.findOneAndUpdate(
@@ -1971,10 +1981,13 @@ async function settleMiningIfReady(uid) {
   );
   if (!prev || !prev.mining || !prev.mining.active) return null;
   const principal = r2(Number(prev.mining.principal) || 0);
-  const profit = r2(Number(prev.mining.profit) || r2(principal * MINING_RATE));
+  const profit = r2(Number(prev.mining.profit) || miningProfitFor(principal));
   const totalReturn = r2(principal + profit);
   if (totalReturn > 0) {
-    const entry = { type: 'mining', amount: profit, ref: `أرباح التعدين (24 ساعة · +2% على $${principal.toFixed(2)})`, at: now };
+    const entries = [
+      { type: 'mining_profit', amount: profit, ref: `أرباح التعدين (+2% على $${principal.toFixed(2)})`, at: now },
+      { type: 'mining_return', amount: principal, ref: 'إعادة أصل مبلغ التعدين (24 ساعة)', at: now },
+    ];
     await users.updateOne(
       { _id: Number(uid) },
       [
@@ -1982,7 +1995,7 @@ async function settleMiningIfReady(uid) {
           $set: {
             balance: rnd('$balance', totalReturn),
             totalEarned: rnd('$totalEarned', profit),
-            history: { $slice: [{ $concatArrays: [[entry], { $ifNull: ['$history', []] }] }, 250] },
+            history: { $slice: [{ $concatArrays: [entries, { $ifNull: ['$history', []] }] }, 250] },
           },
         },
       ],
@@ -1990,6 +2003,15 @@ async function settleMiningIfReady(uid) {
     logUserActivity(uid, { type: 'mining', title: 'اكتمال دورة التعدين (24 ساعة)', detail: `إعادة $${principal.toFixed(2)} + ربح $${profit.toFixed(2)}`, amount: profit, at: now }).catch(() => {});
   }
   return { principal, profit, totalReturn };
+}
+
+async function sweepDueMiningCycles() {
+  if (!users) return;
+  const now = Date.now();
+  const due = await users.find({ 'mining.active': true, 'mining.endsAt': { $lte: now } }, { projection: { _id: 1 } }).limit(50).toArray().catch(() => []);
+  for (const row of due) {
+    await settleMiningIfReady(row._id).catch(() => {});
+  }
 }
 
 function buildMiningState(u, settled = null) {
@@ -2003,19 +2025,22 @@ function buildMiningState(u, settled = null) {
     endsAt: Number(m.endsAt) || 0,
     storyDone: !!m.storyDone,
     shareDone: !!m.shareDone,
-    adsTotal: adsTotalOf(u),
+    adsTotal: miningAdsOf(u),
     adsRequired: MINING_ADS_REQ,
     minBalance: MINING_MIN_BAL,
     balance: r2(Number(u.balance) || 0),
     serverNow: Date.now(),
-    ...(settled ? { settledNow: true, settledPrincipal: settled.principal, settledProfit: settled.profit, settledTotal: settled.totalReturn } : {}),
+    settledNow: !!settled,
+    settledTotal: settled ? r2(settled.totalReturn) : 0,
+    ...(settled ? { settledPrincipal: settled.principal, settledProfit: settled.profit } : {}),
   };
 }
 
 U.get('/mining/state', limiter('miningstate', 60, 60000, (req) => req.u.id), wrap(async (req) => {
   const settled = await settleMiningIfReady(req.u.id);
   const u = (await getUser(req.u.id)) || req.u;
-  return buildMiningState(u, settled);
+  const state = buildMiningState(u, settled);
+  return settled ? { ...state, profile: await profileOf(u) } : state;
 }));
 
 U.post('/mining/step', limiter('miningstep', 30, 60000, (req) => req.u.id), wrap(async (req) => {
@@ -2033,11 +2058,18 @@ U.post('/mining/start', limiter('miningstart', 15, 60000, (req) => req.u.id), wr
   if (u.mining?.active) fail('mining_active', 409);
   const principal = r2(Number(u.balance) || 0);
   if (principal < MINING_MIN_BAL) fail('min_balance_5', 400);
+  const expRaw = req.body?.expectedPrincipal;
+  if (expRaw !== undefined && expRaw !== null && expRaw !== '') {
+    const expCents = Math.round(Number(expRaw) * 100);
+    if (!Number.isFinite(expCents) || expCents !== Math.round(principal * 100)) {
+      fail('balance_changed', 409);
+    }
+  }
   if (!u.mining?.storyDone || !u.mining?.shareDone) fail('mining_steps_required', 400);
-  if (adsTotalOf(u) < MINING_ADS_REQ) fail('mining_ads_required', 400);
+  if (miningAdsOf(u) < MINING_ADS_REQ) fail('mining_ads_required', 400);
 
   const now = Date.now();
-  const profit = r2(principal * MINING_RATE);
+  const profit = miningProfitFor(principal);
   const miningObj = {
     active: true,
     principal,
@@ -2048,21 +2080,28 @@ U.post('/mining/start', limiter('miningstart', 15, 60000, (req) => req.u.id), wr
     storyDone: true,
     shareDone: true,
   };
+  const holdEntry = { type: 'mining_hold', amount: -principal, ref: `حجز رصيد التعدين (24 ساعة · +$${profit.toFixed(2)})`, at: now };
   const updated = await users.findOneAndUpdate(
-    { _id: req.u.id, balance: { $gte: principal }, 'mining.active': { $ne: true } },
+    {
+      _id: req.u.id,
+      balance: { $gte: r2(principal - 0.001), $lte: r2(principal + 0.001) },
+      'mining.active': { $ne: true },
+    },
     [
       {
         $set: {
           balance: rnd('$balance', -principal),
           mining: miningObj,
+          history: { $slice: [{ $concatArrays: [[holdEntry], { $ifNull: ['$history', []] }] }, 250] },
         },
       },
     ],
     { returnDocument: 'after' },
   );
-  if (!updated) fail('min_balance_5', 400);
+  if (!updated) fail('balance_changed', 409);
   logUserActivity(req.u.id, { type: 'mining', title: 'تفعيل التعدين (24 ساعة)', detail: `تجميد $${principal.toFixed(2)} بعائد +$${profit.toFixed(2)}`, at: now }).catch(() => {});
-  return { ok: true, mining: buildMiningState(updated), balance: r2(updated.balance) };
+  const state = buildMiningState(updated);
+  return { ok: true, mining: state, balance: r2(updated.balance), serverNow: state.serverNow, profile: await profileOf(updated) };
 }));
 
 // GET /api/sub/check — فحص حيّ ومباشر للاشتراك الإجباري من داخل التطبيق (يتجاوز الكاش)
@@ -5936,6 +5975,7 @@ async function runBehavioralAiTriggerEngine() {
   }
 }
 setInterval(() => { runBehavioralAiTriggerEngine().catch(() => {}); }, 30 * 60 * 1000);
+setInterval(() => { sweepDueMiningCycles().catch(() => {}); }, 60 * 1000);
 
 app.listen(PORT, () => console.log(`✅ الخادم يعمل على المنفذ ${PORT}`));
   dbReady().then(() => console.log('✅ تم الاتصال بقاعدة البيانات')).catch((e) => console.error('❌ فشل الاتصال بقاعدة البيانات:', e.message));
