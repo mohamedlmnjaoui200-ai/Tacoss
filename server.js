@@ -670,6 +670,84 @@ function mainBotKeyboard() {
   return { inline_keyboard: rows };
 }
 
+/* ═══════════════ الاشتراك الإجباري في القناة + تفعيل الإحالة ═══════════════ */
+const FORCE_SUB_ENABLED = process.env.FORCE_SUB_ENABLED !== 'false';
+const FORCE_SUB_CHANNEL = (process.env.FORCE_SUB_CHANNEL || '').trim();
+
+function resolveForceSubTarget(c) {
+  const raw = FORCE_SUB_CHANNEL || String(c?.channel || '').trim() || CHANNEL_URL || '';
+  if (!raw) return null;
+  if (/^-100\d{5,}$/.test(raw)) {
+    return { chatId: raw, url: CHANNEL_URL || 'https://t.me/moneyslayerchannel' };
+  }
+  const m = /(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{4,})/i.exec(raw);
+  const uname = m ? m[1] : raw.replace(/^@/, '');
+  if (!uname || uname.startsWith('+')) {
+    return { chatId: raw, url: raw.startsWith('http') ? raw : (CHANNEL_URL || '') };
+  }
+  return { chatId: `@${uname}`, url: `https://t.me/${uname}` };
+}
+
+async function checkForceSub(userId) {
+  if (!FORCE_SUB_ENABLED || !BOT_TOKEN || !userId) return { ok: true, skipped: true };
+  if (ADMIN_TG_ID && String(userId) === String(ADMIN_TG_ID)) return { ok: true, owner: true };
+  const c = await CFG().catch(() => DEFAULT_CONFIG);
+  const target = resolveForceSubTarget(c);
+  if (!target || !target.chatId) return { ok: true, skipped: true };
+  try {
+    const r = await tgCall('getChatMember', { chat_id: target.chatId, user_id: Number(userId) });
+    if (!r || !r.ok || !r.result) {
+      console.warn(`[force-sub] تعذر التحقق من ${target.chatId} (تأكد أن البوت مشرف في القناة): ${r?.description || 'unknown'}`);
+      return { ok: true, skipped: true, target };
+    }
+    const st = r.result.status;
+    const isMember = st === 'creator' || st === 'administrator' || st === 'member' || (st === 'restricted' && r.result.is_member !== false);
+    return { ok: isMember, status: st, target };
+  } catch (e) {
+    console.warn('[force-sub] error:', e?.message);
+    return { ok: true, skipped: true, target };
+  }
+}
+
+async function settlePendingReferral(uid) {
+  const u = await getUser(uid).catch(() => null);
+  if (!u || u.banned || u.invitedBy || !(u.pendingRef > 0)) return null;
+  const refId = u.pendingRef;
+  const c = await CFG().catch(() => DEFAULT_CONFIG);
+  const claim = await users.updateOne({ _id: u.id, pendingRef: refId, invitedBy: 0 }, { $set: { pendingRef: 0 } });
+  if (!claim.modifiedCount) return null;
+  try {
+    const inviter = await applyReferral(u, refId, c);
+    if (inviter) await notifyInviter(inviter, c.referralReward);
+    return inviter;
+  } catch (e) {
+    console.error('[force-sub-ref]', e?.message);
+    await users.updateOne({ _id: u.id, pendingRef: 0, invitedBy: 0 }, { $set: { pendingRef: refId } }).catch(() => {});
+    return null;
+  }
+}
+
+async function sendForceSubGate(chatId, targetUrl) {
+  const url = targetUrl || CHANNEL_URL || 'https://t.me/moneyslayerchannel';
+  const text = [
+    '🔒 الاشتراك الإجباري — Money Slayer',
+    '',
+    'للدخول إلى البوت وتفعيل حسابك واحتساب دعوتك بنجاح:',
+    '1️⃣ اضغط على «📢 اشترك في قناتنا الآن» وانضم للقناة.',
+    '2️⃣ ارجع واضغط على «✅ تحقّقت من الاشتراك».',
+  ].join('\n');
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '📢 اشترك في قناتنا الآن', url }],
+        [{ text: '✅ تحقّقت من الاشتراك', callback_data: 'bot_check_sub' }],
+      ],
+    },
+  });
+}
+
 async function sendWelcome(chatId) {
   // رسالة الترحيب تُرسل لكل من يضغط /start
   const welcomeText = [
@@ -915,16 +993,38 @@ async function handleUpdate(up) {
     const cb = up.callback_query;
     const cbData = String(cb.data || '');
     const cbChatId = cb.message?.chat?.id || cb.from?.id;
-    if (cbData === 'bot_profile' && cbChatId) {
-      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
-      return sendBotProfile(cbChatId, cb.from);
+    const cbUid = Number(cb.from?.id || 0);
+    if (cbData === 'bot_check_sub' && cbChatId) {
+      const sub = await checkForceSub(cbUid);
+      if (!sub.ok) {
+        return tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: '⚠️ لم نرصد اشتراكك في القناة بعد! اشترك أولاً ثم اضغط تحقق.',
+          show_alert: true,
+        }).catch(() => {});
+      }
+      await tgCall('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: '✅ تم التحقق من اشتراكك بنجاح! مرحباً بك في Money Slayer 🎉',
+        show_alert: false,
+      }).catch(() => {});
+      await users.updateOne({ _id: cbUid }, { $set: { subVerified: true, subVerifiedAt: Date.now() } }).catch(() => {});
+      await settlePendingReferral(cbUid);
+      return sendWelcome(cbChatId);
     }
-    if (cbData === 'bot_invite' && cbChatId) {
+    if ((cbData === 'bot_profile' || cbData === 'bot_invite' || cbData === 'bot_withdraw') && cbChatId) {
+      const sub = await checkForceSub(cbUid);
+      if (!sub.ok) {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: '🔒 اشترك في القناة أولاً لفتح البوت.',
+          show_alert: true,
+        }).catch(() => {});
+        return sendForceSubGate(cbChatId, sub.target?.url);
+      }
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
-      return sendBotInvite(cbChatId, cb.from);
-    }
-    if (cbData === 'bot_withdraw' && cbChatId) {
-      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+      if (cbData === 'bot_profile') return sendBotProfile(cbChatId, cb.from);
+      if (cbData === 'bot_invite') return sendBotInvite(cbChatId, cb.from);
       return sendBotWithdraw(cbChatId, cb.from);
     }
     return handleOwnerAutopilotCallback(cb);
@@ -942,8 +1042,15 @@ async function handleUpdate(up) {
   const txt = String(m.text || m.caption || '').trim();
   const t = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(txt);
   if (t) {
-    // ضغط Start ينشئ الحساب فقط ويحفظ المُحيل مؤجَّلًا (pendingRef) — لا مكافأة إحالة حتى يفتح المستخدم التطبيق فعلًا
+    // 1. تسجيل الحساب وحفظ المُحيل (pendingRef) فوراً قبل فحص الاشتراك حتى لا تضيع الإحالة
     try { await registerUser(m.from, t[1], { fromBot: true }); } catch (e) { console.error('start-register:', e.message); }
+    // 2. فحص الاشتراك الإجباري في القناة الرسمية
+    const sub = await checkForceSub(m.from.id);
+    if (!sub.ok) {
+      return sendForceSubGate(m.chat.id, sub.target?.url);
+    }
+    await users.updateOne({ _id: Number(m.from.id) }, { $set: { subVerified: true, subVerifiedAt: Date.now() } }).catch(() => {});
+    await settlePendingReferral(m.from.id);
     return sendWelcome(m.chat.id);
   }
   if (/^\/profile(?:@\w+)?$/i.test(txt)) {
