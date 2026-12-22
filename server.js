@@ -4209,8 +4209,8 @@ const ADMIN = {
     const { _id, history, withdrawals, taskState, taskDays, adDays, adBonusDays, onboarded, timeDays, activityLog, adEvents, ...user } = x; // eslint-disable-line no-unused-vars
     const [fr, aiChatDoc, impRows] = await Promise.all([
       users.find({ invitedBy: x.id }).sort({ joinedAt: -1 }).limit(500).toArray(),
-      aiChatsC.findOne({ _id: x.id }).catch(() => null),
-      adImpressions.find({ uid: x.id }).sort({ at: -1 }).limit(40).toArray().catch(() => []),
+      aiChatsC ? aiChatsC.findOne({ _id: x.id }).catch(() => null) : null,
+      adImps ? adImps.find({ uid: x.id }).sort({ at: -1 }).limit(40).toArray().catch(() => []) : [],
     ]);
 
     // Time spent calculations (Today, 7d, 30d, All-Time)
@@ -4246,7 +4246,7 @@ const ADMIN = {
       .sort((a, b2) => (b2.at || 0) - (a.at || 0))
       .slice(0, 80);
 
-    const aiMsgs = aiChatDoc?.messages || [];
+    const aiMsgs = aiChatDoc?.msgs || aiChatDoc?.messages || [];
     const lastAi = aiMsgs.length ? aiMsgs[aiMsgs.length - 1] : null;
     const adConfigShown = {
       enabled: c.ads?.enabled !== false,
