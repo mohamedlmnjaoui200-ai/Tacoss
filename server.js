@@ -1995,6 +1995,7 @@ async function settleMiningIfReady(uid) {
           $set: {
             balance: rnd('$balance', totalReturn),
             totalEarned: rnd('$totalEarned', profit),
+            miningProfitEarned: rnd('$miningProfitEarned', profit),
             history: { $slice: [{ $concatArrays: [entries, { $ifNull: ['$history', []] }] }, 250] },
           },
         },
@@ -4735,20 +4736,62 @@ const ADMIN = {
     return { token: signAdmin(Date.now() + 12 * 3600 * 1000) };
   },
   stats: async () => {
+    await sweepDueMiningCycles().catch(() => {});
+    const now = Date.now();
+    const isActiveMiner = { $and: [{ $eq: ['$mining.active', true] }, { $gt: ['$mining.endsAt', now] }] };
     const [a = {}] = await users.aggregate([{ $group: {
-      _id: null, users: { $sum: 1 }, newToday: { $sum: { $cond: [{ $gt: ['$joinedAt', Date.now() - DAY] }, 1, 0] } },
+      _id: null, users: { $sum: 1 }, newToday: { $sum: { $cond: [{ $gt: ['$joinedAt', now - DAY] }, 1, 0] } },
       banned: { $sum: { $cond: [{ $eq: ['$banned', true] }, 1, 0] } }, totalBalance: { $sum: '$balance' }, totalEarned: { $sum: '$totalEarned' },
       adsToday: { $sum: { $ifNull: [`$adDays.${dayKey()}`, 0] } }, adsPaid: { $sum: { $ifNull: ['$adsEarned', 0] } },
+      miningActiveCount: { $sum: { $cond: [isActiveMiner, 1, 0] } },
+      miningPrincipalTotal: { $sum: { $cond: [isActiveMiner, { $ifNull: ['$mining.principal', 0] }, 0] } },
+      miningPendingProfit: { $sum: { $cond: [isActiveMiner, { $ifNull: ['$mining.profit', 0] }, 0] } },
+      miningProfitTracked: { $sum: { $ifNull: ['$miningProfitEarned', 0] } },
     } }]).toArray();
-    const wd = await users.aggregate([
-      { $match: { 'withdrawals.0': { $exists: true } } }, { $project: { withdrawals: 1 } }, { $unwind: '$withdrawals' },
-      { $group: { _id: '$withdrawals.status', n: { $sum: 1 }, amount: { $sum: '$withdrawals.amount' } } },
-    ]).toArray();
+    const [wd, mpArr] = await Promise.all([
+      users.aggregate([
+        { $match: { 'withdrawals.0': { $exists: true } } }, { $project: { withdrawals: 1 } }, { $unwind: '$withdrawals' },
+        { $group: { _id: '$withdrawals.status', n: { $sum: 1 }, amount: { $sum: '$withdrawals.amount' } } },
+      ]).toArray(),
+      users.aggregate([
+        { $match: { $or: [{ miningProfitEarned: { $gt: 0 } }, { 'history.type': { $in: ['mining_profit', 'mining'] } }] } },
+        {
+          $project: {
+            earned: {
+              $max: [
+                { $ifNull: ['$miningProfitEarned', 0] },
+                {
+                  $sum: {
+                    $map: {
+                      input: {
+                        $filter: {
+                          input: { $ifNull: ['$history', []] },
+                          as: 'h',
+                          cond: { $and: [{ $in: ['$$h.type', ['mining_profit', 'mining']] }, { $gt: ['$$h.amount', 0] }] },
+                        },
+                      },
+                      as: 'm',
+                      in: { $ifNull: ['$$m.amount', 0] },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+        { $group: { _id: null, total: { $sum: '$earned' } } },
+      ]).toArray().catch(() => []),
+    ]);
     const by = (s) => wd.find((x) => x._id === s) || { n: 0, amount: 0 };
+    const miningNetProfit = r2(Math.max(Number(a.miningProfitTracked) || 0, Number(mpArr?.[0]?.total) || 0));
     return { stats: {
       users: a.users || 0, newToday: a.newToday || 0, banned: a.banned || 0, totalBalance: r2(a.totalBalance || 0), totalEarned: r2(a.totalEarned || 0),
       totalPaid: r2(by('paid').amount + by('approved').amount), pendingCount: by('pending').n, pendingAmount: r2(by('pending').amount),
       activePromos: await promos.countDocuments({ active: { $ne: false } }), adsToday: a.adsToday || 0, adsPaid: r2(a.adsPaid || 0),
+      miningActiveCount: a.miningActiveCount || 0,
+      miningPrincipalTotal: r2(a.miningPrincipalTotal || 0),
+      miningPendingProfit: r2(a.miningPendingProfit || 0),
+      miningNetProfit,
     } };
   },
   /* النشطون الآن: «في التطبيق الآن» = آخر طلب موقّع خلال 90 ثانية (lastSeen يُحدَّث مع كل طلب، والتطبيق يرسل /ping كل 30 ثانية وهو ظاهر)،
