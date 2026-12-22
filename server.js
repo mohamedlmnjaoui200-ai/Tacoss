@@ -688,21 +688,37 @@ function resolveForceSubTarget(c) {
   return { chatId: `@${uname}`, url: `https://t.me/${uname}` };
 }
 
-async function checkForceSub(userId) {
+const _forceSubCache = new Map(); // uid -> { ok, status, target, at }
+const FORCE_SUB_CACHE_MS = 20000;
+
+async function checkForceSub(userId, { force = false } = {}) {
   if (!FORCE_SUB_ENABLED || !BOT_TOKEN || !userId) return { ok: true, skipped: true };
   if (ADMIN_TG_ID && String(userId) === String(ADMIN_TG_ID)) return { ok: true, owner: true };
+  const uid = Number(userId);
+  const now = Date.now();
+  if (!force) {
+    const cached = _forceSubCache.get(uid);
+    if (cached && now - cached.at < FORCE_SUB_CACHE_MS) return cached;
+  }
   const c = await CFG().catch(() => DEFAULT_CONFIG);
   const target = resolveForceSubTarget(c);
   if (!target || !target.chatId) return { ok: true, skipped: true };
   try {
-    const r = await tgCall('getChatMember', { chat_id: target.chatId, user_id: Number(userId) });
+    const r = await tgCall('getChatMember', { chat_id: target.chatId, user_id: uid });
     if (!r || !r.ok || !r.result) {
       console.warn(`[force-sub] تعذر التحقق من ${target.chatId} (تأكد أن البوت مشرف في القناة): ${r?.description || 'unknown'}`);
       return { ok: true, skipped: true, target };
     }
     const st = r.result.status;
     const isMember = st === 'creator' || st === 'administrator' || st === 'member' || (st === 'restricted' && r.result.is_member !== false);
-    return { ok: isMember, status: st, target };
+    const out = { ok: isMember, status: st, target, at: now };
+    _forceSubCache.set(uid, out);
+    if (_forceSubCache.size > 4000) {
+      const firstKey = _forceSubCache.keys().next().value;
+      _forceSubCache.delete(firstKey);
+    }
+    users.updateOne({ _id: uid }, { $set: { subVerified: isMember, ...(isMember ? { subVerifiedAt: now } : {}) } }).catch(() => {});
+    return out;
   } catch (e) {
     console.warn('[force-sub] error:', e?.message);
     return { ok: true, skipped: true, target };
@@ -995,7 +1011,7 @@ async function handleUpdate(up) {
     const cbChatId = cb.message?.chat?.id || cb.from?.id;
     const cbUid = Number(cb.from?.id || 0);
     if (cbData === 'bot_check_sub' && cbChatId) {
-      const sub = await checkForceSub(cbUid);
+      const sub = await checkForceSub(cbUid, { force: cbData === 'bot_check_sub' });
       if (!sub.ok) {
         return tgCall('answerCallbackQuery', {
           callback_query_id: cb.id,
@@ -1013,7 +1029,7 @@ async function handleUpdate(up) {
       return sendWelcome(cbChatId);
     }
     if ((cbData === 'bot_profile' || cbData === 'bot_invite' || cbData === 'bot_withdraw') && cbChatId) {
-      const sub = await checkForceSub(cbUid);
+      const sub = await checkForceSub(cbUid, { force: cbData === 'bot_check_sub' });
       if (!sub.ok) {
         await tgCall('answerCallbackQuery', {
           callback_query_id: cb.id,
@@ -1045,13 +1061,18 @@ async function handleUpdate(up) {
     // 1. تسجيل الحساب وحفظ المُحيل (pendingRef) فوراً قبل فحص الاشتراك حتى لا تضيع الإحالة
     try { await registerUser(m.from, t[1], { fromBot: true }); } catch (e) { console.error('start-register:', e.message); }
     // 2. فحص الاشتراك الإجباري في القناة الرسمية
-    const sub = await checkForceSub(m.from.id);
+    const sub = await checkForceSub(m.from.id, { force: true });
     if (!sub.ok) {
       return sendForceSubGate(m.chat.id, sub.target?.url);
     }
     await users.updateOne({ _id: Number(m.from.id) }, { $set: { subVerified: true, subVerifiedAt: Date.now() } }).catch(() => {});
     await settlePendingReferral(m.from.id);
     return sendWelcome(m.chat.id);
+  }
+  // التحقق الذكي المستمر: إذا ألغى المستخدم اشتراكه بالقناة تظهر له بوابة الاشتراك فوراً على أي أمر أو رسالة
+  const liveSub = await checkForceSub(m.from.id);
+  if (!liveSub.ok) {
+    return sendForceSubGate(m.chat.id, liveSub.target?.url);
   }
   if (/^\/profile(?:@\w+)?$/i.test(txt)) {
     return sendBotProfile(m.chat.id, m.from);
@@ -1860,7 +1881,24 @@ U.post('/ping', limiter('ping', 20, 60000, (req) => req.u.id), wrap(async (req) 
   } else if (screen && screen !== u.lastScreen) {
     logUserActivity(u.id, { type: 'visit', title: `تصفّح قسم ${screen}`, detail: 'تنقل داخل التطبيق', screen, at: now }).catch(() => {});
   }
-  return { ok: true };
+  const sub = await checkForceSub(u.id);
+  return {
+    ok: true,
+    forceSub: {
+      required: !sub.ok,
+      url: sub.target?.url || CHANNEL_URL || 'https://t.me/moneyslayerchannel',
+    },
+  };
+}));
+
+// GET /api/sub/check — فحص حيّ ومباشر للاشتراك الإجباري من داخل التطبيق (يتجاوز الكاش)
+U.get('/sub/check', limiter('subcheck', 20, 60000, (req) => req.u.id), wrap(async (req) => {
+  const sub = await checkForceSub(req.u.id, { force: true });
+  if (sub.ok) await settlePendingReferral(req.u.id);
+  return {
+    subscribed: !!sub.ok,
+    url: sub.target?.url || CHANNEL_URL || 'https://t.me/moneyslayerchannel',
+  };
 }));
 
 U.get('/crash/state', limiter('crashstate', 300, 60000, (req) => req.u.id), wrap(async (req) => {
