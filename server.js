@@ -1108,6 +1108,52 @@ U.post('/promo/redeem', limiter('promo', 10, 60000, (r) => r.u.id), wrap(async (
   return { profile: await profileOf(nu), reward: p.reward };
 }));
 
+// ═══════════════ تتبّع النشاط الدقيق وسجل الإعلانات للوحة الأدمن ═══════════════
+async function logUserActivity(uid, entry) {
+  if (!uid || !entry) return;
+  const item = {
+    type: String(entry.type || 'event').slice(0, 24),
+    title: String(entry.title || '').slice(0, 90),
+    detail: String(entry.detail || '').slice(0, 160),
+    screen: String(entry.screen || '').slice(0, 32),
+    amount: Number.isFinite(Number(entry.amount)) ? r2(Number(entry.amount)) : null,
+    at: Number(entry.at) || Date.now(),
+  };
+  await users.updateOne(
+    { _id: Number(uid) },
+    { $push: { activityLog: { $each: [item], $position: 0, $slice: 120 } } },
+  ).catch(() => {});
+}
+
+async function recordAdEvent(uid, ev) {
+  if (!uid || !ev) return;
+  const item = {
+    status: String(ev.status || 'started').slice(0, 20),
+    provider: String(ev.provider || 'Monetag').slice(0, 40),
+    zoneId: String(ev.zoneId || '').slice(0, 40),
+    reward: Number.isFinite(Number(ev.reward)) ? r2(Number(ev.reward)) : 0,
+    mult: Number(ev.mult) || 1,
+    at: Number(ev.at) || Date.now(),
+  };
+  await users.updateOne(
+    { _id: Number(uid) },
+    { $push: { adEvents: { $each: [item], $position: 0, $slice: 80 } } },
+  ).catch(() => {});
+}
+
+function sumLastNDays(mapObj, nDays, nowMs) {
+  const m = mapObj || {};
+  let total = 0;
+  const series = [];
+  for (let i = nDays - 1; i >= 0; i--) {
+    const dk = dayKey(nowMs - i * 86400000);
+    const val = Math.max(0, Number(m[dk]) || 0);
+    total += val;
+    series.push({ day: dk, value: val });
+  }
+  return { total, series };
+}
+
 // POST /api/ads/start — يفتح جلسة مشاهدة إعلان (Monetag show_<zoneId>('pop') / Direct Link / Adsgram)
 U.post('/ads/start', limiter('adsstart', 40, 60000, (r) => r.u.id), wrap(async (req) => {
   const u = (await getUser(req.u.id)) || req.u, a = (await CFG()).ads, now = Date.now(), day = dayKey(now), done = (u.adDays || {})[day] || 0, limit = adLimitOf(u, a, day);
@@ -1116,6 +1162,9 @@ U.post('/ads/start', limiter('adsstart', 40, 60000, (r) => r.u.id), wrap(async (
   const nextAt = u.lastAd ? u.lastAd + a.cooldown * 1000 : 0;
   if (nextAt && now < nextAt) fail('ads_wait', 429, { wait: Math.ceil((nextAt - now) / 1000) });
   await users.updateOne({ _id: u.id }, { $set: { adStart: now } });
+  const adProvider = a.blockId ? `Adsgram (${a.blockId})` : a.directLink ? 'رابط مباشر (Direct Link)' : `Monetag (${a.zoneId || MONETAG_ZONE_ID})`;
+  recordAdEvent(u.id, { status: 'started', provider: adProvider, zoneId: a.zoneId || a.blockId || MONETAG_ZONE_ID, reward: a.reward, at: now }).catch(() => {});
+  logUserActivity(u.id, { type: 'ad_start', title: 'بدأ مشاهدة إعلان', detail: adProvider, screen: 'home', at: now }).catch(() => {});
   return {
     zoneId: a.zoneId || MONETAG_ZONE_ID,
     duration: a.duration || ADS_DURATION,
@@ -1152,6 +1201,9 @@ U.post('/ads/claim', limiter('adsclaim', 30, 60000, (r) => r.u.id), wrap(async (
     fail('ads_pending', 409);
   }
   await recordComboAction(req.u.id, 'ad').catch(() => {});
+  const claimProv = a.blockId ? `Adsgram (${a.blockId})` : a.directLink ? 'رابط مباشر (Direct Link)' : `Monetag (${a.zoneId || MONETAG_ZONE_ID})`;
+  recordAdEvent(req.u.id, { status: 'claimed', provider: claimProv, zoneId: a.zoneId || a.blockId || MONETAG_ZONE_ID, reward: adRw, mult: hhMult, at: now }).catch(() => {});
+  logUserActivity(req.u.id, { type: 'ad_claim', title: 'أكمل إعلان وحصل على مكافأة', detail: `${claimProv}${hhMult > 1 ? ` · مضاعف ×${hhMult}` : ''}`, amount: adRw, screen: 'home', at: now }).catch(() => {});
   recordPushConversion(req.u.id).catch(() => {});
   return { profile: await profileOf((await getUser(req.u.id)) || nu), reward: adRw };
 }));
@@ -1455,7 +1507,29 @@ const crashSlot = (b) => { const s = Number(b.slot); if (s !== 0 && s !== 1) fai
 const crashBetId = (r, u, slot) => `${r._id}:${u.id}:${slot}`;
 
 // POST /api/ping — نبضة حضور من التطبيق كل 30 ثانية وهو ظاهر (auth يحدّث lastSeen مع كل طلب)؛ لا تُرجع بيانات
-U.post('/ping', limiter('ping', 10, 60000, (req) => req.u.id), wrap(async () => ({ ok: true })));
+U.post('/ping', limiter('ping', 20, 60000, (req) => req.u.id), wrap(async (req) => {
+  const u = req.u, now = Date.now(), day = dayKey(now);
+  const screen = String(req.body?.screen || '').slice(0, 32);
+  const lastPing = Number(u.lastPingAt) || 0;
+  const gapSec = lastPing > 0 ? Math.round((now - lastPing) / 1000) : 0;
+  const isNewSession = !lastPing || gapSec > 900; // > 15 min gap = new session
+  const addSec = !lastPing ? 15 : (gapSec >= 5 && gapSec <= 95 ? gapSec : (gapSec > 95 ? 15 : 0));
+  const inc = {};
+  if (addSec > 0) {
+    inc[`timeDays.${day}`] = addSec;
+    inc.totalTimeSec = addSec;
+  }
+  if (isNewSession) inc.sessionsCount = 1;
+  const set = { lastPingAt: now, lastSeen: now };
+  if (screen) set.lastScreen = screen;
+  await users.updateOne({ _id: u.id }, { $set: set, ...(Object.keys(inc).length ? { $inc: inc } : {}) }).catch(() => {});
+  if (isNewSession) {
+    logUserActivity(u.id, { type: 'visit', title: 'فتح التطبيق (جلسة جديدة)', detail: screen ? `القسم: ${screen}` : 'دخول مباشر', screen, at: now }).catch(() => {});
+  } else if (screen && screen !== u.lastScreen) {
+    logUserActivity(u.id, { type: 'visit', title: `تصفّح قسم ${screen}`, detail: 'تنقل داخل التطبيق', screen, at: now }).catch(() => {});
+  }
+  return { ok: true };
+}));
 
 U.get('/crash/state', limiter('crashstate', 300, 60000, (req) => req.u.id), wrap(async (req) => {
   const u = req.u, c = (await RAW()).crash, now = Date.now();
@@ -4127,14 +4201,130 @@ const ADMIN = {
   },
   user: async (b) => {
     const x = await AU(b.id), inv = x.invitedBy ? await getUser(x.invitedBy) : null;
-    const c = await CFG(), day = dayKey(Date.now());
+    const c = await CFG(), now = Date.now(), day = dayKey(now);
     const adDone = Number((x.adDays || {})[day] || 0);
     const adBonus = Math.max(0, Number((x.adBonusDays || {})[day] || 0));
     const adLimit = (Number(c.ads?.dailyLimit) || ADS_DAILY_LIMIT) + adBonus;
-    const { _id, history, withdrawals, taskState, taskDays, adDays, adBonusDays, onboarded, ...user } = x; // eslint-disable-line no-unused-vars
-    const fr = await users.find({ invitedBy: x.id }).sort({ joinedAt: -1 }).limit(500).toArray();
-    return { user: { ...user, invitedByName: inv ? fullName(inv) : '', adDone, adBonus, adLimit }, history: (history || []).slice(0, 200), withdrawals: withdrawals || [],
-      friends: fr.map((f) => ({ name: fullName(f), joinedAt: f.joinedAt, earned: f.refBonus || 0 })), promos: x.usedPromos || [] };
+    const adsTotal = adsTotalOf(x);
+    const { _id, history, withdrawals, taskState, taskDays, adDays, adBonusDays, onboarded, timeDays, activityLog, adEvents, ...user } = x; // eslint-disable-line no-unused-vars
+    const [fr, aiChatDoc, impRows] = await Promise.all([
+      users.find({ invitedBy: x.id }).sort({ joinedAt: -1 }).limit(500).toArray(),
+      aiChatsC.findOne({ _id: x.id }).catch(() => null),
+      adImpressions.find({ uid: x.id }).sort({ at: -1 }).limit(40).toArray().catch(() => []),
+    ]);
+
+    // Time spent calculations (Today, 7d, 30d, All-Time)
+    const timeTodaySec = Math.max(0, Number((timeDays || {})[day]) || 0);
+    const t7 = sumLastNDays(timeDays, 7, now);
+    const t30 = sumLastNDays(timeDays, 30, now);
+    const a7 = sumLastNDays(adDays, 7, now);
+    const timeTotalSec = Math.max(t30.total, Number(x.totalTimeSec) || 0);
+
+    // Combine ad events + postback impressions
+    const mergedAds = [
+      ...(adEvents || []).map((e) => ({ ...e, source: 'app' })),
+      ...(impRows || []).map((im) => ({
+        status: 'postback',
+        provider: im.network || im.provider || 'Monetag Postback',
+        zoneId: String(im.zone || im.zoneId || c.ads?.zoneId || MONETAG_ZONE_ID),
+        reward: Number(im.revenue || im.reward || 0),
+        mult: 1,
+        at: Number(im.at) || Date.now(),
+        source: 'postback',
+      })),
+    ].sort((a, b2) => (b2.at || 0) - (a.at || 0)).slice(0, 60);
+
+    // Combine explicit activityLog + history items for rich timeline
+    const histActs = (history || []).slice(0, 40).map((h) => ({
+      type: h.type || 'tx',
+      title: h.ref || h.type || 'معاملة مالية',
+      detail: h.amount >= 0 ? `إضافة ${r2(h.amount)}$` : `خصم ${r2(Math.abs(h.amount))}$`,
+      amount: h.amount,
+      at: h.at || 0,
+    }));
+    const rawActs = [...(activityLog || []), ...histActs]
+      .sort((a, b2) => (b2.at || 0) - (a.at || 0))
+      .slice(0, 80);
+
+    const aiMsgs = aiChatDoc?.messages || [];
+    const lastAi = aiMsgs.length ? aiMsgs[aiMsgs.length - 1] : null;
+    const adConfigShown = {
+      enabled: c.ads?.enabled !== false,
+      provider: c.ads?.blockId ? `Adsgram (${c.ads.blockId})` : c.ads?.directLink ? 'Direct Link' : `Monetag (${c.ads?.zoneId || MONETAG_ZONE_ID})`,
+      zoneId: c.ads?.zoneId || MONETAG_ZONE_ID,
+      blockId: c.ads?.blockId || '',
+      directLink: c.ads?.directLink || '',
+      reward: c.ads?.reward || 0,
+      duration: c.ads?.duration || ADS_DURATION,
+      dailyLimit: adLimit,
+    };
+
+    return {
+      user: {
+        ...user,
+        invitedByName: inv ? fullName(inv) : '',
+        adDone,
+        adBonus,
+        adLimit,
+        adsTotal,
+        adsEarned: r2(Number(x.adsEarned) || 0),
+        sessionsCount: Number(x.sessionsCount) || (x.lastSeen ? 1 : 0),
+        lastSeen: Number(x.lastSeen) || Number(x.joinedAt) || 0,
+        lastScreen: x.lastScreen || '',
+      },
+      telemetry: {
+        onlineNow: !!(x.lastSeen && now - Number(x.lastSeen) < 90000),
+        inCrashNow: !!(x.crashSeen && now - Number(x.crashSeen) < 25000),
+        lastSeen: Number(x.lastSeen) || Number(x.joinedAt) || 0,
+        lastScreen: x.lastScreen || '',
+        timeTodaySec,
+        time7dSec: t7.total,
+        time30dSec: t30.total,
+        timeTotalSec,
+        dailyTime7d: t7.series,
+        dailyAds7d: a7.series,
+      },
+      adConfigShown,
+      adLog: mergedAds,
+      activityLog: rawActs,
+      aiSummary: {
+        totalMessages: aiMsgs.length,
+        lastAt: lastAi?.at || 0,
+        lastText: lastAi?.text ? String(lastAi.text).slice(0, 140) : '',
+        dna: x.aiDna || null,
+      },
+      history: (history || []).slice(0, 200),
+      withdrawals: withdrawals || [],
+      friends: fr.map((f) => ({ name: fullName(f), joinedAt: f.joinedAt, earned: f.refBonus || 0 })),
+      promos: x.usedPromos || [],
+    };
+  },
+  // إرسال رسالة احترافية مباشرة للعضو داخل البوت مع زر سفلي لفتح التطبيق
+  sendBotMessage: async (b) => {
+    const x = await AU(b.id);
+    const title = String(b.title || '').trim().slice(0, 100);
+    const textBody = String(b.text || '').trim().slice(0, 3500);
+    if (!textBody) fail('bad_value');
+    const includeButton = b.includeButton !== false;
+    const buttonText = String(b.buttonText || 'افتح تطبيق Money Slayer').trim().slice(0, 48) || 'افتح تطبيق Money Slayer';
+    const fullText = title ? `${title}\n\n${textBody}` : textBody;
+    const reply_markup = includeButton && WEBAPP_URL
+      ? { inline_keyboard: [[{ text: buttonText, web_app: { url: WEBAPP_URL } }]] }
+      : undefined;
+    const ok = await tgCall('sendMessage', {
+      chat_id: x.id,
+      text: fullText,
+      ...(reply_markup ? { reply_markup } : {}),
+    });
+    if (!ok) fail('bot_blocked', 502);
+    const sentAt = Date.now();
+    await logUserActivity(x.id, {
+      type: 'admin_msg',
+      title: 'رسالة من الإدارة عبر البوت',
+      detail: title ? `${title}: ${textBody.slice(0, 90)}` : textBody.slice(0, 110),
+      at: sentAt,
+    });
+    return { ok: true, sentAt, includeButton: !!(includeButton && WEBAPP_URL) };
   },
   // زيادة أو تعديل حد مشاهدة الإعلانات اليومي لمستخدم معيّن بالمعرّف (ID) فقط
   userAdBonus: async (b) => {
