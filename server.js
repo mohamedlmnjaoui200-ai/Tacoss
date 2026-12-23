@@ -2476,11 +2476,18 @@ app.get('/offer', async (req, res) => {
   if (!isWall) return res.status(410).type('text/plain; charset=utf-8').send('هذه المهمة توقفت نهائياً. ارجع إلى التطبيق واختر من العروض العالمية المجانية.');
   if (!/^cpa_[a-f0-9]{16,}$/i.test(c)) return res.status(400).type('text/plain; charset=utf-8').send('رابط المهمة غير مكتمل. ارجع إلى التطبيق وافتح المهمة من قسم عروض CPA.');
   let uid = null;
-  try {
-    await ensureMongo();
-    const click = await cpaClicksC.findOne({ _id: c }, { projection: { uid: 1 } });
-    uid = click?.uid || null;
-  } catch {}
+  const uParam = String(req.query.u || '');
+  const sParam = String(req.query.s || '');
+  if (uParam && sParam) {
+    const expect = crypto.createHmac('sha256', String(process.env.CPA_POSTBACK_SECRET || process.env.MYLEAD_POSTBACK_SECRET || 'money-slayer')).update(`${uParam}.${c}`).digest('hex').slice(0, 32);
+    if (expect.length === sParam.length && crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(sParam))) uid = uParam;
+  }
+  if (!uid) {
+    try {
+      const click = await cpaClicksC.findOne({ _id: c }, { projection: { uid: 1 } });
+      uid = click?.uid || null;
+    } catch {}
+  }
   if (!uid) return res.status(400).type('text/plain; charset=utf-8').send('رابط المهمة غير مكتمل. ارجع إلى التطبيق وافتح المهمة من قسم عروض CPA حتى يُحتسب إكمالك على حسابك.');
   return res.redirect(302, `https://reward-me.eu/728f805e-ff0e-11f1-ac51-129a1c289511?player_id=${encodeURIComponent(uid)}`);
 });
@@ -3330,7 +3337,11 @@ U.post('/tasks/start', wrap(async (req) => {
       { _id: u.id, [`taskState.${id}.status`]: { $ne: 'done' } },
       { $set: { [`taskState.${id}`]: st } },
     );
-    const finalUrl = buildCpaTrackingUrl(t.url, click._id);
+    let finalUrl = buildCpaTrackingUrl(t.url, click._id);
+    if (/\/offer\?/.test(finalUrl)) {
+      const sig = crypto.createHmac('sha256', String(process.env.CPA_POSTBACK_SECRET || process.env.MYLEAD_POSTBACK_SECRET || 'money-slayer')).update(`${u.id}.${click._id}`).digest('hex').slice(0, 32);
+      finalUrl += `&u=${encodeURIComponent(u.id)}&s=${sig}`;
+    }
     return { task: publicTask(t, { id: u.id, taskState: { [id]: st } }), url: finalUrl };
   }
 
