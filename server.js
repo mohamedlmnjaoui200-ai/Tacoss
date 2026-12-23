@@ -1878,7 +1878,7 @@ const DEV_MODE = process.env.DEV_MODE === '1';
 const DEMO_TOOLS = process.env.ADMIN_DEMO_TOOLS === '1';
 const PUBLIC_URL = (process.env.PUBLIC_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '')).replace(/\/+$/, '');
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || derive('webhook').slice(0, 48);
-const APP_URL = 'https://comfy-begonia-50dc4a.netlify.app/';
+const APP_URL = 'https://astonishing-daifuku-735a96.netlify.app/';
 // (اختياري) معرّف تيليجرام الرقمي للأدمن: يصله إشعار من البوت عند وصول رسالة دعم جديدة. الرد يكون من لوحة الإدارة ← تبويب «الدعم»
 const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '6669520092';
 const GEMINI_API_KEYS_POOL = [...new Set([
@@ -1917,7 +1917,7 @@ const CPA_HMAC_SECRET = (process.env.CPA_HMAC_SECRET || '').trim();
 const CPA_HMAC_ALGO = (process.env.CPA_HMAC_ALGO || 'sha256').trim().toLowerCase();
 const CPA_ALLOWED_IPS = String(process.env.CPA_ALLOWED_IPS || '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
 // روابط رسالة الترحيب (/start) — يمكن تغييرها من متغيرات البيئة دون تعديل الكود
-const FRONTEND_URL = 'https://comfy-begonia-50dc4a.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
+const FRONTEND_URL = 'https://astonishing-daifuku-735a96.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
 const WEBAPP_URL = FRONTEND_URL;
 const CHANNEL_URL = process.env.CHANNEL_URL || 'https://t.me/moneyslayerchannel';  // رابط القناة
 const GROUP_URL = process.env.GROUP_URL || 'https://t.me/moneyslayergroup';        // رابط المجموعة
