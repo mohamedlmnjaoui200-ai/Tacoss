@@ -86,6 +86,1782 @@ try {
 
 const express = require('express');
 const { MongoClient } = require('mongodb');
+/* ═══════════════ الوحدات المدمجة: adminCore + adminBot + adminWeb.html ═══════════════ */
+const __ADMIN_CORE_MOD = (() => {
+  const module = { exports: {} };
+  const exports = module.exports;
+
+
+const crypto = require('crypto');
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Money Slayer — Unified Admin Core (RBAC + Audit Log + Single Source of Truth)
+   يُستخدم بشكل مشترك بين لوحة البوت (/admin) ولوحة المتصفح (/admin)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+const ROLE_LABELS = {
+  owner: 'مالك (Owner)',
+  admin: 'أدمن (Admin)',
+  moderator: 'مشرف (Moderator)',
+  support: 'دعم فني (Support)',
+};
+
+const ROLE_PERMS = {
+  owner: ['*'],
+  admin: [
+    'stats.view', 'users.view', 'users.ban', 'users.balance', 'users.reset', 'users.edit',
+    'tasks.view', 'tasks.manage', 'withdrawals.view', 'withdrawals.decide',
+    'referrals.view', 'referrals.manage', 'settings.view', 'settings.manage',
+    'notify.single', 'notify.broadcast', 'audit.view', 'admins.view',
+  ],
+  moderator: [
+    'stats.view', 'users.view', 'users.ban', 'users.balance',
+    'tasks.view', 'tasks.toggle', 'withdrawals.view', 'withdrawals.decide',
+    'referrals.view', 'notify.single', 'notify.broadcast', 'audit.view',
+  ],
+  support: [
+    'stats.view', 'users.view', 'withdrawals.view', 'referrals.view', 'notify.single',
+  ],
+};
+
+function hasPerm(actor, perm) {
+  if (!actor || !actor.role) return false;
+  const list = ROLE_PERMS[actor.role];
+  if (!list) return false;
+  return list.includes('*') || list.includes(perm);
+}
+
+function parseIdList(raw) {
+  return [...new Set(
+    String(raw || '')
+      .split(/[,\s;]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{4,20}$/.test(s)),
+  )];
+}
+
+function sanitizeCountries(input) {
+  const raw = Array.isArray(input) ? input : String(input || 'ALL').split(/[,\s;]+/);
+  const list = [...new Set(raw.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))];
+  if (!list.length || list.includes('ALL') || list.includes('*')) return ['ALL'];
+  const valid = list.filter((c) => /^[A-Z]{2}$/.test(c));
+  return valid.length ? valid : ['ALL'];
+}
+
+function createAdminCore(deps) {
+  const {
+    getCollections,
+    CFG,
+    RAW,
+    resetCfgCache,
+    r2,
+    rnd,
+    dayKey,
+    fullName,
+    getUser,
+    credit,
+    tgCall,
+    safeEq,
+    fail,
+    escRe,
+    isCpaTask,
+    isValidCpaTemplate,
+    getCpaSummaryStats,
+    getCpaPerOfferStats,
+    sweepDueMiningCycles,
+    adsTotalOf,
+    env,
+  } = deps;
+
+  const OWNER_IDS = parseIdList(env.OWNER_TG_IDS || env.ADMIN_TG_ID || '');
+  const SEED_ADMIN_IDS = parseIdList(env.ADMIN_TG_IDS || '');
+  const SESSION_SECRET = env.ADMIN_SESSION_SECRET || env.ADMIN_SECRET || '';
+  const WEB_USER = String(env.ADMIN_USER || 'admin').trim();
+  const WEB_PASS = String(env.ADMIN_PANEL_PASSWORD || env.ADMIN_PASS || '').trim();
+  const BOT_TOKEN = String(env.BOT_TOKEN || '').trim();
+
+  function isEnvOwner(tgId) {
+    const s = String(tgId || '').trim();
+    return !!s && OWNER_IDS.includes(s);
+  }
+
+  async function ensureIndexes() {
+    const { adminUsersC, adminAuditC } = getCollections();
+    if (!adminUsersC || !adminAuditC) return;
+    await Promise.all([
+      adminUsersC.createIndex({ tgId: 1 }, { unique: true, sparse: true }),
+      adminUsersC.createIndex({ role: 1 }),
+      adminAuditC.createIndex({ at: -1 }),
+      adminAuditC.createIndex({ actorId: 1, at: -1 }),
+      adminAuditC.createIndex({ targetId: 1, at: -1 }),
+      adminAuditC.createIndex({ action: 1, at: -1 }),
+    ]).catch(() => {});
+
+    // Bootstrap ENV owners & admins without overwriting existing roles
+    const now = Date.now();
+    for (const id of OWNER_IDS) {
+      await adminUsersC.updateOne(
+        { _id: `tg:${id}` },
+        { $set: { tgId: id, role: 'owner', active: true, source: 'env', updatedAt: now }, $setOnInsert: { name: `Owner #${id}`, createdAt: now, addedBy: 'env' } },
+        { upsert: true },
+      ).catch(() => {});
+    }
+    for (const id of SEED_ADMIN_IDS) {
+      if (OWNER_IDS.includes(id)) continue;
+      await adminUsersC.updateOne(
+        { _id: `tg:${id}` },
+        { $setOnInsert: { tgId: id, role: 'admin', active: true, source: 'env', name: `Admin #${id}`, createdAt: now, updatedAt: now, addedBy: 'env' } },
+        { upsert: true },
+      ).catch(() => {});
+    }
+  }
+
+  async function resolveAdminByTgId(tgId) {
+    const id = String(tgId || '').trim();
+    if (!/^\d{4,20}$/.test(id)) return null;
+    if (isEnvOwner(id)) {
+      const { adminUsersC } = getCollections();
+      const doc = adminUsersC ? await adminUsersC.findOne({ _id: `tg:${id}` }).catch(() => null) : null;
+      return { id: `tg:${id}`, tgId: id, name: doc?.name || `المالك #${id}`, role: 'owner', channel: 'bot', perms: ROLE_PERMS.owner };
+    }
+    const { adminUsersC } = getCollections();
+    if (!adminUsersC) return null;
+    const doc = await adminUsersC.findOne({ tgId: id, active: { $ne: false } }).catch(() => null);
+    if (!doc || !ROLE_PERMS[doc.role]) return null;
+    return { id: doc._id, tgId: id, name: doc.name || `أدمن #${id}`, role: doc.role, channel: 'bot', perms: ROLE_PERMS[doc.role] };
+  }
+
+  function signWebSession(actor) {
+    if (!SESSION_SECRET) fail('server_misconfigured', 503, { message: 'ADMIN_SESSION_SECRET غير مضبوط في Railway' });
+    const payload = {
+      id: actor.id,
+      tgId: actor.tgId || '',
+      name: actor.name || 'Admin',
+      role: actor.role,
+      exp: Date.now() + 12 * 3600 * 1000,
+      nonce: crypto.randomBytes(8).toString('hex'),
+    };
+    const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
+    return `${b64}.${sig}`;
+  }
+
+  function verifyWebSession(token) {
+    if (!token || !SESSION_SECRET) return null;
+    const [b64, sig] = String(token).split('.');
+    if (!b64 || !sig) return null;
+    const expected = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
+    if (!safeEq(sig, expected)) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+      if (!payload || !payload.exp || Date.now() > payload.exp) return null;
+      if (!ROLE_PERMS[payload.role]) return null;
+      return {
+        id: String(payload.id || 'web:owner'),
+        tgId: String(payload.tgId || ''),
+        name: String(payload.name || 'Admin'),
+        role: payload.role,
+        channel: 'web',
+        perms: ROLE_PERMS[payload.role],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function loginWeb({ username, password, tgId } = {}) {
+    if (!WEB_PASS) fail('admin_password_missing', 503, { message: 'يجب ضبط ADMIN_PANEL_PASSWORD في متغيرات Railway' });
+    const uIn = String(username || '').trim();
+    const pIn = String(password || '');
+    const tgIn = String(tgId || '').trim();
+
+    // 1. Login as specific Telegram Admin/Role if tgId provided
+    if (tgIn && /^\d{4,20}$/.test(tgIn)) {
+      const resolved = await resolveAdminByTgId(tgIn);
+      if (!resolved) fail('bad_login', 401, { message: 'معرّف الأدمن أو كلمة المرور غير صحيحة' });
+      const { adminUsersC } = getCollections();
+      const doc = adminUsersC ? await adminUsersC.findOne({ _id: `tg:${tgIn}` }).catch(() => null) : null;
+      const expectedPass = (doc?.webPassHash && pIn)
+        ? safeEq(crypto.createHash('sha256').update(pIn).digest('hex'), doc.webPassHash)
+        : safeEq(pIn, WEB_PASS);
+      if (!expectedPass) fail('bad_login', 401, { message: 'معرّف الأدمن أو كلمة المرور غير صحيحة' });
+      const actor = { ...resolved, channel: 'web' };
+      return { token: signWebSession(actor), actor };
+    }
+
+    // 2. Primary Owner/Web login via ENV ADMIN_USER + ADMIN_PANEL_PASSWORD (or ADMIN_PASS)
+    const userOk = !WEB_USER || !uIn || safeEq(uIn, WEB_USER);
+    if (!userOk || !safeEq(pIn, WEB_PASS)) {
+      fail('bad_login', 401, { message: 'اسم المستخدم أو كلمة المرور غير صحيحة' });
+    }
+    const primaryOwnerId = OWNER_IDS[0] || '';
+    const actor = {
+      id: primaryOwnerId ? `tg:${primaryOwnerId}` : 'web:owner',
+      tgId: primaryOwnerId,
+      name: uIn || WEB_USER || 'المالك',
+      role: 'owner',
+      channel: 'web',
+      perms: ROLE_PERMS.owner,
+    };
+    return { token: signWebSession(actor), actor };
+  }
+
+  async function logAudit(actor, { action, targetType = '', targetId = '', before = null, after = null, reason = '', ip = '' }) {
+    const { adminAuditC } = getCollections();
+    if (!adminAuditC) return;
+    const entry = {
+      actorId: String(actor?.id || 'unknown'),
+      actorTgId: String(actor?.tgId || ''),
+      actorName: String(actor?.name || 'Admin'),
+      actorRole: String(actor?.role || 'unknown'),
+      channel: actor?.channel === 'bot' ? 'bot' : 'web',
+      action: String(action || ''),
+      targetType: String(targetType || ''),
+      targetId: String(targetId || ''),
+      before: before ?? null,
+      after: after ?? null,
+      reason: String(reason || '').slice(0, 300),
+      ip: String(ip || '').slice(0, 64),
+      at: Date.now(),
+    };
+    await adminAuditC.insertOne(entry).catch(() => {});
+  }
+
+  function requirePerm(actor, perm) {
+    if (!actor) fail('unauthorized', 401, { message: 'يرجى تسجيل الدخول' });
+    if (!hasPerm(actor, perm)) fail('forbidden', 403, { message: `ليست لديك صلاحية (${perm})` });
+  }
+
+  /* ───────────── Unified Action Dispatcher ───────────── */
+  async function execAdmin(actor, action, payload = {}, meta = {}) {
+    const { users, tasksC, settingsC, adminUsersC, adminAuditC } = getCollections();
+    const b = payload || {};
+    const ip = meta.ip || '';
+    const now = Date.now();
+    const DAY = 86400000;
+
+    switch (action) {
+      /* ═══ 1. الإحصائيات الشاملة ═══ */
+      case 'stats.overview': {
+        requirePerm(actor, 'stats.view');
+        await sweepDueMiningCycles().catch(() => {});
+        const isActiveMiner = { $and: [{ $eq: ['$mining.active', true] }, { $gt: ['$mining.endsAt', now] }] };
+        const [a = {}] = await users.aggregate([{
+          $group: {
+            _id: null,
+            users: { $sum: 1 },
+            newToday: { $sum: { $cond: [{ $gt: ['$joinedAt', now - DAY] }, 1, 0] } },
+            banned: { $sum: { $cond: [{ $eq: ['$banned', true] }, 1, 0] } },
+            totalBalance: { $sum: { $ifNull: ['$balance', 0] } },
+            totalEarned: { $sum: { $ifNull: ['$totalEarned', 0] } },
+            completedTasks: { $sum: { $ifNull: ['$completed', 0] } },
+            adsToday: { $sum: { $ifNull: [`$adDays.${dayKey(now)}`, 0] } },
+            miningActiveCount: { $sum: { $cond: [isActiveMiner, 1, 0] } },
+            miningPrincipalTotal: { $sum: { $cond: [isActiveMiner, { $ifNull: ['$mining.principal', 0] }, 0] } },
+            miningPendingProfit: { $sum: { $cond: [isActiveMiner, { $ifNull: ['$mining.profit', 0] }, 0] } },
+            miningProfitTracked: { $sum: { $ifNull: ['$miningProfitEarned', 0] } },
+          },
+        }]).toArray();
+
+        const [wd, topBalance, topRefAgg, cpa, activeTasksCount, totalTasksCount] = await Promise.all([
+          users.aggregate([
+            { $match: { 'withdrawals.0': { $exists: true } } },
+            { $project: { withdrawals: 1 } },
+            { $unwind: '$withdrawals' },
+            { $group: { _id: '$withdrawals.status', n: { $sum: 1 }, amount: { $sum: '$withdrawals.amount' } } },
+          ]).toArray(),
+          users.find({ banned: { $ne: true } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, balance: 1, totalEarned: 1 } })
+            .sort({ balance: -1 }).limit(10).toArray(),
+          users.aggregate([
+            { $match: { invitedBy: { $gt: 0 } } },
+            { $group: { _id: '$invitedBy', count: { $sum: 1 } } },
+            { $sort: { count: -1 } },
+            { $limit: 10 },
+          ]).toArray(),
+          getCpaSummaryStats(),
+          tasksC.countDocuments({ active: { $ne: false } }),
+          tasksC.countDocuments({}),
+        ]);
+
+        const refIds = topRefAgg.map((r) => r._id);
+        const refUsers = refIds.length
+          ? await users.find({ _id: { $in: refIds } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, referralEarnings: 1 } }).toArray()
+          : [];
+        const refMap = new Map(refUsers.map((u) => [u.id, u]));
+        const topReferrals = topRefAgg.map((r) => {
+          const u = refMap.get(r._id) || { id: r._id };
+          return { id: r._id, name: fullName(u), username: u.username || '', count: r.count, earned: r2(u.referralEarnings || 0) };
+        });
+
+        const by = (s) => wd.find((x) => x._id === s) || { n: 0, amount: 0 };
+        return {
+          stats: {
+            users: a.users || 0,
+            newToday: a.newToday || 0,
+            banned: a.banned || 0,
+            totalBalance: r2(a.totalBalance || 0),
+            totalEarned: r2(a.totalEarned || 0),
+            completedTasks: a.completedTasks || 0,
+            adsToday: a.adsToday || 0,
+            activeTasks: activeTasksCount,
+            totalTasks: totalTasksCount,
+            withdrawals: {
+              pendingCount: by('pending').n,
+              pendingAmount: r2(by('pending').amount),
+              paidCount: by('paid').n + by('approved').n,
+              paidAmount: r2(by('paid').amount + by('approved').amount),
+              rejectedCount: by('rejected').n,
+              rejectedAmount: r2(by('rejected').amount),
+            },
+            mining: {
+              activeCount: a.miningActiveCount || 0,
+              principalTotal: r2(a.miningPrincipalTotal || 0),
+              pendingProfit: r2(a.miningPendingProfit || 0),
+              netProfit: r2(a.miningProfitTracked || 0),
+            },
+            cpa,
+            topBalance: topBalance.map((u) => ({ id: u.id, name: fullName(u), username: u.username || '', balance: r2(u.balance || 0), totalEarned: r2(u.totalEarned || 0) })),
+            topReferrals,
+          },
+        };
+      }
+
+      /* ═══ 2. المستخدمون ═══ */
+      case 'users.list': {
+        requirePerm(actor, 'users.view');
+        const q = String(b.q || '').trim();
+        const filter = String(b.filter || 'all');
+        const page = Math.max(1, Math.round(Number(b.page) || 1));
+        const limit = Math.min(50, Math.max(5, Math.round(Number(b.limit) || 20)));
+        const and = [];
+        if (q) {
+          and.push({
+            $expr: {
+              $regexMatch: {
+                input: { $concat: [{ $toString: '$_id' }, ' ', { $ifNull: ['$first_name', ''] }, ' ', { $ifNull: ['$last_name', ''] }, ' ', { $ifNull: ['$username', ''] }] },
+                regex: escRe(q),
+                options: 'i',
+              },
+            },
+          });
+        }
+        if (filter === 'banned') and.push({ banned: true });
+        else if (filter === 'active') and.push({ banned: { $ne: true }, lastSeen: { $gt: now - DAY } });
+        else if (filter === 'rich') and.push({ balance: { $gte: 5 } });
+        else if (filter === 'mining') and.push({ 'mining.active': true, 'mining.endsAt': { $gt: now } });
+        const flt = and.length ? { $and: and } : {};
+        const [total, list] = await Promise.all([
+          users.countDocuments(flt),
+          users.find(flt).sort({ joinedAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+        ]);
+        const ids = list.map((x) => x.id);
+        const refCounts = ids.length
+          ? await users.aggregate([{ $match: { invitedBy: { $in: ids } } }, { $group: { _id: '$invitedBy', n: { $sum: 1 } } }]).toArray()
+          : [];
+        const cm = new Map(refCounts.map((x) => [x._id, x.n]));
+        return {
+          total,
+          page,
+          pages: Math.max(1, Math.ceil(total / limit)),
+          users: list.map((x) => ({
+            id: x.id,
+            name: fullName(x),
+            first_name: x.first_name || '',
+            last_name: x.last_name || '',
+            username: x.username || '',
+            balance: r2(x.balance || 0),
+            points: Math.round(Number(x.points || 0)),
+            totalEarned: r2(x.totalEarned || 0),
+            adsTotal: adsTotalOf(x),
+            completed: x.completed || 0,
+            friends: cm.get(x.id) || 0,
+            banned: !!x.banned,
+            banReason: x.banReason || '',
+            miningActive: !!(x.mining?.active && x.mining.endsAt > now),
+            joinedAt: x.joinedAt || 0,
+            lastSeen: x.lastSeen || 0,
+          })),
+        };
+      }
+
+      case 'users.get': {
+        requirePerm(actor, 'users.view');
+        const uid = Number(b.id);
+        if (!Number.isSafeInteger(uid) || uid <= 0) fail('not_found', 404);
+        const x = await getUser(uid);
+        if (!x) fail('not_found', 404);
+        const [friends, inviter] = await Promise.all([
+          users.find({ invitedBy: uid }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, joinedAt: 1, balance: 1, completed: 1 } }).sort({ joinedAt: -1 }).limit(100).toArray(),
+          x.invitedBy ? getUser(x.invitedBy) : null,
+        ]);
+        return {
+          user: {
+            id: x.id,
+            name: fullName(x),
+            first_name: x.first_name || '',
+            last_name: x.last_name || '',
+            username: x.username || '',
+            balance: r2(x.balance || 0),
+            points: Math.round(Number(x.points || 0)),
+            totalEarned: r2(x.totalEarned || 0),
+            adsTotal: adsTotalOf(x),
+            adsToday: Number((x.adDays || {})[dayKey(now)] || 0),
+            completed: x.completed || 0,
+            banned: !!x.banned,
+            banReason: x.banReason || '',
+            adminNote: x.adminNote || '',
+            invitedBy: x.invitedBy || 0,
+            inviterName: inviter ? fullName(inviter) : '',
+            referralEarnings: r2(x.referralEarnings || 0),
+            mining: x.mining || null,
+            joinedAt: x.joinedAt || 0,
+            lastSeen: x.lastSeen || 0,
+            lastIp: x.lastIp || '',
+            withdrawals: (x.withdrawals || []).slice(0, 20),
+            history: (x.history || []).slice(0, 30),
+            friendsCount: friends.length,
+            friends: friends.map((f) => ({ id: f.id, name: fullName(f), username: f.username || '', joinedAt: f.joinedAt || 0, completed: f.completed || 0 })),
+          },
+        };
+      }
+
+      case 'users.ban': {
+        requirePerm(actor, 'users.ban');
+        const uid = Number(b.id);
+        const x = await getUser(uid);
+        if (!x) fail('not_found', 404);
+        if (isEnvOwner(uid)) fail('forbidden', 403, { message: 'لا يمكن حظر مالك التطبيق' });
+        const banned = !!b.banned;
+        const reason = String(b.reason || '').trim().slice(0, 200);
+        await users.updateOne({ _id: uid }, { $set: { banned, banReason: banned ? reason : '' } });
+        await logAudit(actor, {
+          action: banned ? 'users.ban' : 'users.unban',
+          targetType: 'user',
+          targetId: String(uid),
+          before: { banned: !!x.banned, banReason: x.banReason || '' },
+          after: { banned, banReason: banned ? reason : '' },
+          reason,
+          ip,
+        });
+        return { ok: true, id: uid, banned, banReason: banned ? reason : '' };
+      }
+
+      case 'users.balance': {
+        requirePerm(actor, 'users.balance');
+        const uid = Number(b.id);
+        const x = await getUser(uid);
+        if (!x) fail('not_found', 404);
+        const field = b.kind === 'points' ? 'points' : 'balance';
+        const delta = field === 'points' ? Math.round(Number(b.amount)) : r2(Number(b.amount));
+        const reason = String(b.reason || '').trim().slice(0, 200);
+        if (!Number.isFinite(delta) || delta === 0) fail('bad_value', 400, { message: 'أدخل قيمة صالحة غير صفرية' });
+        if (!reason) fail('reason_required', 400, { message: 'يجب كتابة سبب واضح للتعديل' });
+
+        if (field === 'points') {
+          const curPts = Math.round(Number(x.points || 0));
+          if (delta < 0 && curPts + delta < 0) fail('insufficient', 402, { message: 'النقاط الحالية لا تكفي للخصم' });
+          const nextPts = Math.max(0, curPts + delta);
+          await users.updateOne({ _id: uid }, { $set: { points: nextPts } });
+          await logAudit(actor, { action: 'users.points', targetType: 'user', targetId: String(uid), before: { points: curPts }, after: { points: nextPts, delta }, reason, ip });
+          return { ok: true, id: uid, points: nextPts, balance: r2(x.balance || 0) };
+        }
+
+        const beforeBal = r2(x.balance || 0);
+        const nu = await credit(
+          delta < 0 ? { _id: uid, balance: { $gte: -delta } } : { _id: uid },
+          'admin',
+          delta,
+          { ref: reason },
+          { earn: delta > 0 },
+        );
+        if (!nu) fail('insufficient', 402, { message: 'الرصيد الحالي لا يكفي للخصم' });
+        const afterBal = r2(nu.balance || 0);
+        await logAudit(actor, { action: delta > 0 ? 'users.credit' : 'users.debit', targetType: 'user', targetId: String(uid), before: { balance: beforeBal }, after: { balance: afterBal, delta }, reason, ip });
+        return { ok: true, id: uid, balance: afterBal };
+      }
+
+      case 'users.resetBalance': {
+        requirePerm(actor, 'users.reset');
+        const uid = Number(b.id);
+        const x = await getUser(uid);
+        if (!x) fail('not_found', 404);
+        const reason = String(b.reason || '').trim().slice(0, 200) || 'تصفير رصيد من الإدارة';
+        const beforeBal = r2(x.balance || 0);
+        const entry = { type: 'admin', amount: -beforeBal, ref: `تصفير رصيد: ${reason}`, at: now };
+        await users.updateOne(
+          { _id: uid },
+          [{ $set: { balance: 0, history: { $slice: [{ $concatArrays: [[entry], { $ifNull: ['$history', []] }] }, 250] } } }],
+        );
+        await logAudit(actor, { action: 'users.resetBalance', targetType: 'user', targetId: String(uid), before: { balance: beforeBal }, after: { balance: 0 }, reason, ip });
+        return { ok: true, id: uid, balance: 0 };
+      }
+
+      case 'users.edit': {
+        requirePerm(actor, 'users.edit');
+        const uid = Number(b.id);
+        const x = await getUser(uid);
+        if (!x) fail('not_found', 404);
+        const patch = {};
+        if (b.first_name !== undefined) patch.first_name = String(b.first_name).trim().slice(0, 64);
+        if (b.last_name !== undefined) patch.last_name = String(b.last_name).trim().slice(0, 64);
+        if (b.username !== undefined) patch.username = String(b.username).trim().replace(/^@/, '').slice(0, 64);
+        if (b.adminNote !== undefined) patch.adminNote = String(b.adminNote).trim().slice(0, 300);
+        if (!Object.keys(patch).length) fail('bad_value');
+        await users.updateOne({ _id: uid }, { $set: patch });
+        await logAudit(actor, {
+          action: 'users.edit',
+          targetType: 'user',
+          targetId: String(uid),
+          before: { first_name: x.first_name || '', last_name: x.last_name || '', username: x.username || '', adminNote: x.adminNote || '' },
+          after: patch,
+          reason: String(b.reason || 'تعديل بيانات المستخدم').slice(0, 200),
+          ip,
+        });
+        return { ok: true, id: uid, updated: patch };
+      }
+
+      case 'users.delete': {
+        // حذف حساب المستخدم محصور بالمالك فقط + تأكيد مزدوج إلزامي
+        requirePerm(actor, '*');
+        const uid = Number(b.id);
+        if (!Number.isSafeInteger(uid) || uid <= 0) fail('not_found', 404);
+        if (isEnvOwner(uid)) fail('forbidden', 403, { message: 'لا يمكن حذف حساب المالك' });
+        if (b.confirmDouble !== true || String(b.confirmId || '').trim() !== String(uid)) {
+          fail('double_confirm_required', 400, { message: 'يتطلب حذف الحساب تأكيدًا مزدوجًا بكتابة معرّف المستخدم' });
+        }
+        const x = await getUser(uid);
+        if (!x) fail('not_found', 404);
+        await users.deleteOne({ _id: uid });
+        await users.updateMany({ invitedBy: uid }, { $set: { invitedBy: 0 } });
+        await logAudit(actor, {
+          action: 'users.delete',
+          targetType: 'user',
+          targetId: String(uid),
+          before: { id: x.id, name: fullName(x), balance: r2(x.balance || 0), totalEarned: r2(x.totalEarned || 0) },
+          after: null,
+          reason: String(b.reason || 'حذف حساب بتأكيد مزدوج').slice(0, 200),
+          ip,
+        });
+        return { ok: true, deletedId: uid };
+      }
+
+      /* ═══ 3. المهام و CPA ═══ */
+      case 'tasks.list': {
+        requirePerm(actor, 'tasks.view');
+        const [list, perOffer] = await Promise.all([
+          tasksC.find({}).sort({ ord: 1, _id: 1 }).toArray(),
+          getCpaPerOfferStats(),
+        ]);
+        const map = new Map(perOffer.map((x) => [x.taskId, x]));
+        return {
+          tasks: list.map((t) => {
+            const { _id, ...rest } = t;
+            return {
+              ...rest,
+              id: rest.id || _id,
+              dailyLimit: Math.max(0, Math.round(Number(rest.dailyLimit) || 0)),
+              countries: sanitizeCountries(rest.countries),
+              active: rest.active !== false,
+              ...(isCpaTask(rest) ? { cpaStats: map.get(rest.id || _id) || { clicks: 0, pending: 0, approved: 0, rejected: 0, done: 0, paidOut: 0, conversionRate: 0 } } : {}),
+            };
+          }),
+        };
+      }
+
+      case 'tasks.save': {
+        requirePerm(actor, 'tasks.manage');
+        const inp = { ...(b.task || b) };
+        const title = String(inp.title || '').trim().slice(0, 140);
+        if (!title) fail('bad_value', 400, { message: 'عنوان المهمة مطلوب' });
+        const reward = r2(Number(inp.reward));
+        if (!Number.isFinite(reward) || reward < 0) fail('bad_value', 400, { message: 'قيمة المكافأة غير صالحة' });
+        const id = String(inp.id || `t${Date.now().toString(36)}`).trim();
+        if (!/^[a-zA-Z0-9_-]{2,48}$/.test(id)) fail('bad_value', 400, { message: 'معرّف المهمة غير صالح' });
+        const isCpa = inp.type === 'cpa' || inp.check === 'cpa';
+        const url = String(inp.url || '').trim().slice(0, 1000);
+        const description = String(inp.description || '').trim().slice(0, 2000);
+        if (isCpa) {
+          if (!isValidCpaTemplate(url)) fail('bad_value', 400, { message: 'رابط CPA يجب أن يكون HTTPS ويحتوي على {click_id} مرة واحدة' });
+          if (!description) fail('bad_value', 400, { message: 'خطوات تنفيذ عرض CPA مطلوبة' });
+          if (reward < 0.01) fail('bad_value', 400, { message: 'مكافأة CPA يجب ألا تقل عن 0.01$' });
+        }
+        const old = await tasksC.findOne({ _id: id });
+        const doc = {
+          _id: id,
+          id,
+          title,
+          description,
+          url,
+          reward,
+          type: isCpa ? 'cpa' : (['normal', 'register', 'social'].includes(inp.type) ? inp.type : 'normal'),
+          check: isCpa ? 'cpa' : (['bio', 'name', 'story'].includes(inp.check) ? inp.check : ''),
+          minutes: Math.max(1, Math.min(1440, Math.round(Number(inp.minutes) || (isCpa ? 3 : 1)))),
+          dailyLimit: Math.max(0, Math.min(1000000, Math.round(Number(inp.dailyLimit) || 0))),
+          countries: sanitizeCountries(inp.countries),
+          offerId: String(inp.offerId || '').trim().slice(0, 128),
+          network: String(inp.network || '').trim().slice(0, 60),
+          icon: String(inp.icon || (isCpa ? 'target' : 'gift')).trim().slice(0, 32),
+          sticker: /^[a-z0-9-]{1,40}$/.test(String(inp.sticker || '').trim()) ? String(inp.sticker).trim() : '',
+          verifySeconds: isCpa ? 0 : Math.min(3600, Math.max(0, Math.round(Number(inp.verifySeconds) || 0))),
+          checkText: isCpa ? '' : String(inp.checkText || '').trim().slice(0, 60),
+          storyImage: isCpa ? '' : String(inp.storyImage || '').trim().slice(0, 500),
+          active: inp.active !== false,
+          ord: old ? old.ord : Date.now(),
+        };
+        await tasksC.replaceOne({ _id: id }, doc, { upsert: true });
+        await logAudit(actor, {
+          action: old ? 'tasks.update' : 'tasks.create',
+          targetType: 'task',
+          targetId: id,
+          before: old ? { title: old.title, reward: old.reward, active: old.active !== false, countries: old.countries || ['ALL'] } : null,
+          after: { title: doc.title, reward: doc.reward, type: doc.type, active: doc.active, dailyLimit: doc.dailyLimit, countries: doc.countries },
+          ip,
+        });
+        return { ok: true, task: doc };
+      }
+
+      case 'tasks.toggle': {
+        if (!hasPerm(actor, 'tasks.manage') && !hasPerm(actor, 'tasks.toggle')) fail('forbidden', 403);
+        const id = String(b.id || '').trim();
+        const old = await tasksC.findOne({ _id: id });
+        if (!old) fail('not_found', 404);
+        const nextActive = b.active !== undefined ? !!b.active : old.active === false;
+        await tasksC.updateOne({ _id: id }, { $set: { active: nextActive } });
+        await logAudit(actor, { action: 'tasks.toggle', targetType: 'task', targetId: id, before: { active: old.active !== false }, after: { active: nextActive }, ip });
+        return { ok: true, id, active: nextActive };
+      }
+
+      case 'tasks.reorder': {
+        requirePerm(actor, 'tasks.manage');
+        const id = String(b.id || '').trim();
+        const dir = b.direction === 'up' ? -1 : 1;
+        const list = await tasksC.find({}).sort({ ord: 1, _id: 1 }).toArray();
+        const idx = list.findIndex((t) => t._id === id);
+        if (idx < 0) fail('not_found', 404);
+        const swapIdx = idx + dir;
+        if (swapIdx < 0 || swapIdx >= list.length) return { ok: true, moved: false };
+        const reordered = [...list];
+        [reordered[idx], reordered[swapIdx]] = [reordered[swapIdx], reordered[idx]];
+        await Promise.all(reordered.map((t, i) => tasksC.updateOne({ _id: t._id }, { $set: { ord: i + 1 } })));
+        await logAudit(actor, { action: 'tasks.reorder', targetType: 'task', targetId: id, before: { index: idx }, after: { index: swapIdx }, ip });
+        return { ok: true, moved: true };
+      }
+
+      case 'tasks.delete': {
+        requirePerm(actor, 'tasks.manage');
+        const id = String(b.id || '').trim();
+        const old = await tasksC.findOne({ _id: id });
+        if (!old) fail('not_found', 404);
+        await tasksC.deleteOne({ _id: id });
+        await logAudit(actor, { action: 'tasks.delete', targetType: 'task', targetId: id, before: { title: old.title, reward: old.reward, type: old.type }, after: null, ip });
+        return { ok: true, deletedId: id };
+      }
+
+      /* ═══ 4. السحوبات ═══ */
+      case 'withdrawals.list': {
+        requirePerm(actor, 'withdrawals.view');
+        const status = String(b.status || 'pending');
+        const pipe = [
+          { $match: { 'withdrawals.0': { $exists: true } } },
+          { $project: { withdrawals: 1, first_name: 1, last_name: 1, username: 1, balance: 1 } },
+          { $unwind: '$withdrawals' },
+        ];
+        if (status !== 'all') {
+          pipe.push({
+            $match: {
+              'withdrawals.status': status === 'approved' ? { $in: ['paid', 'approved'] } : status,
+            },
+          });
+        }
+        pipe.push(
+          {
+            $replaceWith: {
+              $mergeObjects: ['$withdrawals', {
+                userId: '$_id',
+                userName: { $trim: { input: { $concat: [{ $ifNull: ['$first_name', ''] }, ' ', { $ifNull: ['$last_name', ''] }] } } },
+                username: { $ifNull: ['$username', ''] },
+                userBalance: { $ifNull: ['$balance', 0] },
+              }],
+            },
+          },
+          { $sort: { at: -1 } },
+          { $limit: Math.min(200, Math.max(10, Number(b.limit) || 60)) },
+        );
+        const rows = await users.aggregate(pipe).toArray();
+        return { withdrawals: rows };
+      }
+
+      case 'withdrawals.decide': {
+        requirePerm(actor, 'withdrawals.decide');
+        const id = String(b.id || '').trim();
+        const decision = b.decision === 'approve' || b.decision === 'paid' ? 'paid' : (b.decision === 'reject' || b.decision === 'rejected' ? 'rejected' : '');
+        if (!id || !decision) fail('bad_value');
+        const reason = String(b.reason || '').trim().slice(0, 240);
+        if (decision === 'rejected' && !reason) fail('reason_required', 400, { message: 'يجب كتابة سبب رفض السحب' });
+
+        const u = await users.findOne({ 'withdrawals.id': id });
+        if (!u) fail('not_found', 404);
+        const w = (u.withdrawals || []).find((x) => x.id === id);
+        if (!w) fail('not_found', 404);
+        if (w.status !== 'pending') fail('done', 409, { message: 'تمت معالجة هذا الطلب مسبقًا' });
+
+        const setFields = {
+          'withdrawals.$.status': decision,
+          'withdrawals.$.decidedAt': now,
+          'withdrawals.$.decidedBy': actor.name,
+          ...(reason ? { 'withdrawals.$.note': reason } : {}),
+        };
+        const upd = await users.updateOne({ _id: u._id, 'withdrawals': { $elemMatch: { id, status: 'pending' } } }, { $set: setFields });
+        if (!upd.modifiedCount) fail('done', 409);
+
+        let refunded = 0;
+        if (decision === 'rejected') {
+          refunded = r2(Number(w.amount) || 0);
+          if (refunded > 0) {
+            await credit({ _id: u._id }, 'refund', refunded, { ref: `إرجاع سحب مرفوض (${reason})` }, { earn: false });
+          }
+        }
+
+        if (BOT_TOKEN) {
+          const msg = decision === 'paid'
+            ? `✅ <b>تمت الموافقة على طلب السحب ودفع المبلغ!</b>\n💰 المبلغ: <b>$${r2(w.amount).toFixed(2)}</b>\n🏦 الطريقة: ${w.method || ''}${reason ? `\n📝 ملاحظة: ${reason}` : ''}`
+            : `❌ <b>تم رفض طلب السحب وإرجاع المبلغ لرصيدك</b>\n💰 المبلغ المُعاد: <b>$${refunded.toFixed(2)}</b>\n📝 السبب: ${reason}`;
+          tgCall('sendMessage', { chat_id: u._id, text: msg, parse_mode: 'HTML' }).catch(() => {});
+        }
+
+        await logAudit(actor, {
+          action: decision === 'paid' ? 'withdrawals.approve' : 'withdrawals.reject',
+          targetType: 'withdrawal',
+          targetId: id,
+          before: { status: 'pending', amount: w.amount, userId: u._id },
+          after: { status: decision, refunded, userId: u._id },
+          reason,
+          ip,
+        });
+        return { ok: true, id, status: decision, refunded };
+      }
+
+      /* ═══ 5. الإحالات ═══ */
+      case 'referrals.overview': {
+        requirePerm(actor, 'referrals.view');
+        const c = await CFG();
+        const topAgg = await users.aggregate([
+          { $match: { invitedBy: { $gt: 0 } } },
+          { $group: { _id: '$invitedBy', count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+          { $limit: 25 },
+        ]).toArray();
+        const ids = topAgg.map((r) => r._id);
+        const docs = ids.length ? await users.find({ _id: { $in: ids } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, referralEarnings: 1 } }).toArray() : [];
+        const map = new Map(docs.map((d) => [d.id, d]));
+        const totalInvited = await users.countDocuments({ invitedBy: { $gt: 0 } });
+        return {
+          referralReward: r2(c.referralReward || 0),
+          referralCommissionPct: r2(c.referralCommissionPct || 0),
+          totalInvited,
+          top: topAgg.map((r) => {
+            const u = map.get(r._id) || { id: r._id };
+            return { id: r._id, name: fullName(u), username: u.username || '', count: r.count, earned: r2(u.referralEarnings || 0) };
+          }),
+        };
+      }
+
+      case 'referrals.user': {
+        requirePerm(actor, 'referrals.view');
+        const uid = Number(b.id);
+        const u = await getUser(uid);
+        if (!u) fail('not_found', 404);
+        const list = await users.find({ invitedBy: uid }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, joinedAt: 1, completed: 1, balance: 1 } }).sort({ joinedAt: -1 }).limit(200).toArray();
+        return {
+          user: { id: u.id, name: fullName(u), referralEarnings: r2(u.referralEarnings || 0) },
+          referrals: list.map((x) => ({ id: x.id, name: fullName(x), username: x.username || '', joinedAt: x.joinedAt || 0, completed: x.completed || 0, balance: r2(x.balance || 0) })),
+        };
+      }
+
+      case 'referrals.updateSettings': {
+        requirePerm(actor, 'referrals.manage');
+        const cur = await RAW();
+        const patch = {};
+        if (b.referralReward !== undefined) {
+          const v = r2(Number(b.referralReward));
+          if (!Number.isFinite(v) || v < 0 || v > 1000) fail('bad_value');
+          patch.referralReward = v;
+        }
+        if (b.referralCommissionPct !== undefined) {
+          const v = r2(Number(b.referralCommissionPct));
+          if (!Number.isFinite(v) || v < 0 || v > 100) fail('bad_value');
+          patch.referralCommissionPct = v;
+        }
+        if (!Object.keys(patch).length) fail('bad_value');
+        await settingsC.updateOne({ _id: 'main' }, { $set: patch }, { upsert: true });
+        resetCfgCache();
+        await logAudit(actor, {
+          action: 'referrals.updateSettings',
+          targetType: 'settings',
+          targetId: 'referrals',
+          before: { referralReward: cur.referralReward, referralCommissionPct: cur.referralCommissionPct || 0 },
+          after: patch,
+          ip,
+        });
+        return { ok: true, ...patch };
+      }
+
+      /* ═══ 6. الإعدادات العامة ووضع الصيانة ═══ */
+      case 'settings.get': {
+        requirePerm(actor, 'settings.view');
+        const s = await RAW();
+        return {
+          settings: {
+            appName: s.appName || 'Money Slayer',
+            minWithdraw: r2(s.minWithdraw ?? 50),
+            withdrawAdsRequired: Math.round(Number(s.withdrawAdsRequired ?? 3000)),
+            withdrawAdsThreshold: r2(s.withdrawAdsThreshold ?? 50),
+            welcomeBonus: r2(s.welcomeBonus ?? 0.5),
+            referralReward: r2(s.referralReward ?? 1),
+            referralCommissionPct: r2(s.referralCommissionPct ?? 0),
+            chestReward: r2(s.chestReward ?? 0.3),
+            dailyGoal: Math.round(Number(s.dailyGoal ?? 3)),
+            adsReward: r2(s.ads?.reward ?? 0.02),
+            adsDailyLimit: Math.round(Number(s.ads?.dailyLimit ?? 50)),
+            registrationEnabled: s.registrationEnabled !== false,
+            withdrawEnabled: s.withdrawEnabled !== false,
+            tasksEnabled: s.tasksEnabled !== false,
+            maintenanceEnabled: !!s.maintenanceEnabled,
+            maintenanceMessage: String(s.maintenanceMessage || 'التطبيق في وضع الصيانة المؤقتة لتحسين الأداء، نعود قريبًا.').trim(),
+          },
+        };
+      }
+
+      case 'settings.save': {
+        requirePerm(actor, 'settings.manage');
+        const cur = await RAW();
+        const patch = {};
+        const numField = (k, min, max, roundInt = false) => {
+          if (b[k] === undefined) return;
+          const v = roundInt ? Math.round(Number(b[k])) : r2(Number(b[k]));
+          if (!Number.isFinite(v) || v < min || v > max) fail('bad_value', 400, { message: `قيمة غير صالحة للحقل ${k}` });
+          patch[k] = v;
+        };
+        numField('minWithdraw', 0.01, 100000);
+        numField('withdrawAdsRequired', 0, 1000000, true);
+        numField('withdrawAdsThreshold', 0, 100000);
+        numField('welcomeBonus', 0, 1000);
+        numField('referralReward', 0, 1000);
+        numField('referralCommissionPct', 0, 100);
+        numField('chestReward', 0, 1000);
+        numField('dailyGoal', 1, 100, true);
+
+        if (b.adsReward !== undefined || b.adsDailyLimit !== undefined) {
+          const nextAds = { ...(cur.ads || {}) };
+          if (b.adsReward !== undefined) {
+            const v = r2(Number(b.adsReward));
+            if (!Number.isFinite(v) || v < 0 || v > 100) fail('bad_value');
+            nextAds.reward = v;
+          }
+          if (b.adsDailyLimit !== undefined) {
+            const v = Math.round(Number(b.adsDailyLimit));
+            if (!Number.isFinite(v) || v < 1 || v > 10000) fail('bad_value');
+            nextAds.dailyLimit = v;
+          }
+          patch.ads = nextAds;
+        }
+        for (const bk of ['registrationEnabled', 'withdrawEnabled', 'tasksEnabled', 'maintenanceEnabled']) {
+          if (b[bk] !== undefined) patch[bk] = !!b[bk];
+        }
+        if (b.maintenanceMessage !== undefined) {
+          patch.maintenanceMessage = String(b.maintenanceMessage || '').trim().slice(0, 500);
+        }
+        if (!Object.keys(patch).length) fail('bad_value');
+        await settingsC.updateOne({ _id: 'main' }, { $set: patch }, { upsert: true });
+        resetCfgCache();
+        await logAudit(actor, {
+          action: 'settings.save',
+          targetType: 'settings',
+          targetId: 'main',
+          before: Object.fromEntries(Object.keys(patch).map((k) => [k, cur[k]])),
+          after: patch,
+          ip,
+        });
+        return { ok: true, updated: patch };
+      }
+
+      /* ═══ 7. الإشعارات (معاينة + إرسال) ═══ */
+      case 'notify.preview':
+      case 'notify.send': {
+        const target = String(b.target || 'all'); // all | single | segment
+        requirePerm(actor, target === 'single' ? 'notify.single' : 'notify.broadcast');
+        const text = String(b.text || '').trim().slice(0, 3500);
+        if (!text) fail('bad_value', 400, { message: 'نص الرسالة مطلوب' });
+
+        let flt = { banned: { $ne: true } };
+        let label = 'جميع المستخدمين';
+        if (target === 'single') {
+          const uid = Number(b.userId);
+          if (!Number.isSafeInteger(uid) || uid <= 0) fail('bad_value', 400, { message: 'أدخل معرّف مستخدم صحيح' });
+          flt = { _id: uid };
+          label = `مستخدم واحد (#${uid})`;
+        } else if (target === 'segment') {
+          const seg = String(b.segment || 'active_24h');
+          if (seg === 'active_24h') { flt = { banned: { $ne: true }, lastSeen: { $gt: now - DAY } }; label = 'النشطون خلال 24 ساعة'; }
+          else if (seg === 'rich_5') { flt = { banned: { $ne: true }, balance: { $gte: 5 } }; label = 'رصيدهم 5$ فأكثر'; }
+          else if (seg === 'miners') { flt = { banned: { $ne: true }, 'mining.active': true, 'mining.endsAt': { $gt: now } }; label = 'المعدّنون النشطون'; }
+          else if (seg === 'new_today') { flt = { banned: { $ne: true }, joinedAt: { $gt: now - DAY } }; label = 'المنضمون اليوم'; }
+          else fail('bad_value');
+        }
+
+        const count = await users.countDocuments(flt);
+        if (action === 'notify.preview') {
+          return { preview: { target, label, count, text } };
+        }
+
+        if (!BOT_TOKEN) fail('bot_not_configured', 503, { message: 'BOT_TOKEN غير مضبوط' });
+        const recipients = await users.find(flt, { projection: { _id: 1 } }).limit(5000).toArray();
+        let sent = 0, failed = 0;
+        for (const r of recipients) {
+          try {
+            const res = await tgCall('sendMessage', { chat_id: r._id, text });
+            if (res && res.ok) sent++; else failed++;
+          } catch {
+            failed++;
+          }
+        }
+        await logAudit(actor, {
+          action: 'notify.send',
+          targetType: target,
+          targetId: target === 'single' ? String(b.userId) : String(b.segment || 'all'),
+          before: null,
+          after: { label, total: recipients.length, sent, failed, textPreview: text.slice(0, 120) },
+          ip,
+        });
+        return { ok: true, total: recipients.length, sent, failed, label };
+      }
+
+      /* ═══ 8. الأدمن والصلاحيات (المالك فقط للإدارة) ═══ */
+      case 'admins.list': {
+        requirePerm(actor, 'admins.view');
+        const list = await adminUsersC.find({}).sort({ createdAt: 1 }).toArray();
+        return {
+          roles: ROLE_LABELS,
+          admins: list.map((a) => ({
+            id: a._id,
+            tgId: a.tgId || '',
+            name: a.name || '',
+            role: a.role,
+            roleLabel: ROLE_LABELS[a.role] || a.role,
+            active: a.active !== false,
+            isEnvOwner: isEnvOwner(a.tgId),
+            addedBy: a.addedBy || '',
+            createdAt: a.createdAt || 0,
+          })),
+        };
+      }
+
+      case 'admins.add': {
+        requirePerm(actor, '*');
+        const tgId = String(b.tgId || '').trim();
+        if (!/^\d{4,20}$/.test(tgId)) fail('bad_value', 400, { message: 'أدخل معرّف تيليجرام رقميًا صحيحًا' });
+        const role = String(b.role || 'support').trim();
+        if (!ROLE_PERMS[role]) fail('bad_value', 400, { message: 'الدور غير صالح' });
+        const name = String(b.name || `أدمن #${tgId}`).trim().slice(0, 80);
+        const doc = {
+          _id: `tg:${tgId}`,
+          tgId,
+          name,
+          role,
+          active: true,
+          addedBy: actor.name,
+          updatedAt: now,
+        };
+        if (b.webPassword && String(b.webPassword).length >= 6) {
+          doc.webPassHash = crypto.createHash('sha256').update(String(b.webPassword)).digest('hex');
+        }
+        const old = await adminUsersC.findOne({ _id: doc._id });
+        await adminUsersC.updateOne({ _id: doc._id }, { $set: doc, $setOnInsert: { createdAt: now } }, { upsert: true });
+        await logAudit(actor, {
+          action: old ? 'admins.update' : 'admins.add',
+          targetType: 'admin',
+          targetId: tgId,
+          before: old ? { role: old.role, name: old.name } : null,
+          after: { role, name },
+          ip,
+        });
+        return { ok: true, tgId, role, name };
+      }
+
+      case 'admins.setRole': {
+        requirePerm(actor, '*');
+        const tgId = String(b.tgId || '').trim();
+        const role = String(b.role || '').trim();
+        if (!/^\d{4,20}$/.test(tgId) || !ROLE_PERMS[role]) fail('bad_value');
+        if (isEnvOwner(tgId) && role !== 'owner') fail('forbidden', 403, { message: 'لا يمكن تخفيض دور مالك معرّف في متغيرات البيئة' });
+        const old = await adminUsersC.findOne({ _id: `tg:${tgId}` });
+        if (!old) fail('not_found', 404);
+        await adminUsersC.updateOne({ _id: `tg:${tgId}` }, { $set: { role, updatedAt: now } });
+        await logAudit(actor, { action: 'admins.setRole', targetType: 'admin', targetId: tgId, before: { role: old.role }, after: { role }, ip });
+        return { ok: true, tgId, role };
+      }
+
+      case 'admins.remove': {
+        requirePerm(actor, '*');
+        const tgId = String(b.tgId || '').trim();
+        if (!/^\d{4,20}$/.test(tgId)) fail('bad_value');
+        if (isEnvOwner(tgId)) fail('forbidden', 403, { message: 'لا يمكن حذف مالك معرّف في متغيرات البيئة' });
+        const old = await adminUsersC.findOne({ _id: `tg:${tgId}` });
+        if (!old) fail('not_found', 404);
+        await adminUsersC.deleteOne({ _id: `tg:${tgId}` });
+        await logAudit(actor, { action: 'admins.remove', targetType: 'admin', targetId: tgId, before: { role: old.role, name: old.name }, after: null, ip });
+        return { ok: true, removedTgId: tgId };
+      }
+
+      /* ═══ 9. سجل التدقيق ═══ */
+      case 'audit.list': {
+        requirePerm(actor, 'audit.view');
+        const limit = Math.min(100, Math.max(10, Number(b.limit) || 40));
+        const flt = {};
+        if (b.action) flt.action = String(b.action);
+        if (b.channel === 'bot' || b.channel === 'web') flt.channel = b.channel;
+        if (b.targetId) flt.targetId = String(b.targetId);
+        const rows = await adminAuditC.find(flt).sort({ at: -1 }).limit(limit).toArray();
+        return { logs: rows };
+      }
+
+      default:
+        fail('not_found', 404);
+    }
+  }
+
+  return {
+    ROLE_LABELS,
+    ROLE_PERMS,
+    OWNER_IDS,
+    hasPerm,
+    isEnvOwner,
+    sanitizeCountries,
+    ensureIndexes,
+    resolveAdminByTgId,
+    signWebSession,
+    verifyWebSession,
+    loginWeb,
+    logAudit,
+    execAdmin,
+  };
+}
+
+module.exports = { createAdminCore, ROLE_LABELS, ROLE_PERMS, sanitizeCountries };
+
+  return module.exports;
+})();
+const { createAdminCore } = __ADMIN_CORE_MOD;
+
+const __ADMIN_BOT_MOD = (() => {
+  const module = { exports: {} };
+  const exports = module.exports;
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Money Slayer — Interactive Telegram Bot Admin Panel (/admin)
+   يتصل مباشرة بـ adminCore الموحّد (نفس البيانات والصلاحيات وسجل التدقيق)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function fmtMoney(n) {
+  return `$${Number(n || 0).toFixed(2)}`;
+}
+
+function fmtDate(ms) {
+  if (!ms) return '—';
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 16);
+}
+
+function createAdminBot({ adminCore, tgCall, publicUrl }) {
+  // Multi-step interactive state per admin Telegram ID (TTL 15 min)
+  const sessions = new Map();
+
+  function setSession(tgId, state) {
+    sessions.set(String(tgId), { ...state, exp: Date.now() + 15 * 60 * 1000 });
+  }
+  function getSession(tgId) {
+    const s = sessions.get(String(tgId));
+    if (!s) return null;
+    if (Date.now() > s.exp) { sessions.delete(String(tgId)); return null; }
+    return s;
+  }
+  function clearSession(tgId) {
+    sessions.delete(String(tgId));
+  }
+
+  async function sendOrEdit(chatId, messageId, text, keyboard) {
+    const payload = {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...(keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}),
+    };
+    if (messageId) {
+      const r = await tgCall('editMessageText', { ...payload, message_id: messageId }).catch(() => null);
+      if (r && r.ok) return r;
+    }
+    return tgCall('sendMessage', payload).catch(() => null);
+  }
+
+  function buildMainMenu(actor) {
+    const rows = [];
+    const r1 = [];
+    if (adminCore.hasPerm(actor, 'users.view')) r1.push({ text: '👥 المستخدمون', callback_data: 'adm:users:all:1' });
+    if (adminCore.hasPerm(actor, 'tasks.view')) r1.push({ text: '🎯 المهام و CPA', callback_data: 'adm:tasks:list' });
+    if (r1.length) rows.push(r1);
+
+    const r2 = [];
+    if (adminCore.hasPerm(actor, 'withdrawals.view')) r2.push({ text: '💸 السحوبات', callback_data: 'adm:wd:pending' });
+    if (adminCore.hasPerm(actor, 'referrals.view')) r2.push({ text: '🤝 الإحالات', callback_data: 'adm:refs:home' });
+    if (r2.length) rows.push(r2);
+
+    const r3 = [];
+    if (adminCore.hasPerm(actor, 'settings.view')) r3.push({ text: '⚙️ الإعدادات والصيانة', callback_data: 'adm:set:home' });
+    if (adminCore.hasPerm(actor, 'notify.single') || adminCore.hasPerm(actor, 'notify.broadcast')) r3.push({ text: '📢 الإشعارات', callback_data: 'adm:notify:home' });
+    if (r3.length) rows.push(r3);
+
+    const r4 = [];
+    if (adminCore.hasPerm(actor, 'stats.view')) r4.push({ text: '📊 الإحصائيات', callback_data: 'adm:stats' });
+    if (adminCore.hasPerm(actor, 'audit.view')) r4.push({ text: '📜 سجل التدقيق', callback_data: 'adm:audit' });
+    if (r4.length) rows.push(r4);
+
+    if (adminCore.hasPerm(actor, '*')) {
+      rows.push([{ text: '👑 الأدمن والصلاحيات', callback_data: 'adm:admins:list' }]);
+    }
+    if (publicUrl) {
+      rows.push([{ text: '🌐 فتح لوحة المتصفح (/admin)', url: `${publicUrl}/admin` }]);
+    }
+    return rows;
+  }
+
+  async function showHome(chatId, messageId, actor) {
+    clearSession(actor.tgId);
+    const roleLabel = adminCore.ROLE_LABELS[actor.role] || actor.role;
+    const text = `🛡️ <b>لوحة إدارة Money Slayer الموحّدة</b>\n\n👤 الحساب: <b>${escHtml(actor.name)}</b>\n🎖️ الدور: <b>${escHtml(roleLabel)}</b>\n\nاختر القسم المطلوب من الأزرار أدناه:`;
+    return sendOrEdit(chatId, messageId, text, buildMainMenu(actor));
+  }
+
+  async function showStats(chatId, messageId, actor) {
+    const { stats: s } = await adminCore.execAdmin(actor, 'stats.overview');
+    const topB = (s.topBalance || []).slice(0, 5).map((u, i) => `${i + 1}. <b>${escHtml(u.name)}</b> (<code>${u.id}</code>) — <b>${fmtMoney(u.balance)}</b>`).join('\n') || 'لا يوجد';
+    const topR = (s.topReferrals || []).slice(0, 5).map((u, i) => `${i + 1}. <b>${escHtml(u.name)}</b> (<code>${u.id}</code>) — <b>${u.count}</b> إحالة`).join('\n') || 'لا يوجد';
+    const text = [
+      '📊 <b>الإحصائيات الشاملة</b>',
+      '',
+      `👥 المستخدمون: <b>${s.users}</b> (جدد اليوم: <b>${s.newToday}</b> · محظورون: <b>${s.banned}</b>)`,
+      `💰 مجموع الأرصدة: <b>${fmtMoney(s.totalBalance)}</b> | الأرباح: <b>${fmtMoney(s.totalEarned)}</b>`,
+      `✅ المهام المكتملة: <b>${s.completedTasks}</b> | إعلانات اليوم: <b>${s.adsToday}</b>`,
+      `⛏️ التعدين النشط: <b>${s.mining.activeCount}</b> · أمواله: <b>${fmtMoney(s.mining.principalTotal)}</b> · صافي أرباحه: <b>${fmtMoney(s.mining.netProfit)}</b>`,
+      `🎯 CPA: نقرات <b>${s.cpa.clicks}</b> · مقبولة <b>${s.cpa.approved + s.cpa.done}</b> · نسبة <b>${s.cpa.conversionRate}%</b>`,
+      `💸 السحوبات: معلّق <b>${s.withdrawals.pendingCount}</b> (${fmtMoney(s.withdrawals.pendingAmount)}) · مدفوع <b>${s.withdrawals.paidCount}</b> (${fmtMoney(s.withdrawals.paidAmount)})`,
+      '',
+      '🏆 <b>أعلى 5 رصيدًا:</b>',
+      topB,
+      '',
+      '🤝 <b>أعلى 5 إحالات:</b>',
+      topR,
+    ].join('\n');
+    return sendOrEdit(chatId, messageId, text, [
+      [{ text: '🔄 تحديث', callback_data: 'adm:stats' }, { text: '🏠 الرئيسية', callback_data: 'adm:home' }],
+    ]);
+  }
+
+  async function showUsers(chatId, messageId, actor, filter = 'all', page = 1, q = '') {
+    const res = await adminCore.execAdmin(actor, 'users.list', { filter, page, limit: 8, q });
+    const lines = res.users.map((u) => `${u.banned ? '🚫' : '👤'} <b>${escHtml(u.name)}</b> (<code>${u.id}</code>) · ${fmtMoney(u.balance)} · إحالات: ${u.friends}`);
+    const text = `👥 <b>المستخدمون</b> (${res.total}) — صفحة ${res.page}/${res.pages}${q ? `\n🔎 بحث: <code>${escHtml(q)}</code>` : ''}\n\n${lines.join('\n') || 'لا توجد نتائج.'}`;
+    const kb = [
+      [
+        { text: '🔎 بحث عن مستخدم', callback_data: 'adm:u:search' },
+        { text: filter === 'banned' ? '✅ الكل' : '🚫 المحظورون', callback_data: `adm:users:${filter === 'banned' ? 'all' : 'banned'}:1` },
+      ],
+      [
+        { text: '💰 رصيد ≥ $5', callback_data: 'adm:users:rich:1' },
+        { text: '⛏️ المعدّنون', callback_data: 'adm:users:mining:1' },
+      ],
+      ...res.users.map((u) => [{ text: `${u.banned ? '🚫' : '👤'} ${u.name.slice(0, 22)} (#${u.id}) · ${fmtMoney(u.balance)}`, callback_data: `adm:u:view:${u.id}` }]),
+    ];
+    const nav = [];
+    if (res.page > 1) nav.push({ text: '◀️ السابق', callback_data: `adm:users:${filter}:${res.page - 1}` });
+    if (res.page < res.pages) nav.push({ text: 'التالي ▶️', callback_data: `adm:users:${filter}:${res.page + 1}` });
+    if (nav.length) kb.push(nav);
+    kb.push([{ text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showUserCard(chatId, messageId, actor, uid) {
+    const { user: u } = await adminCore.execAdmin(actor, 'users.get', { id: uid });
+    const text = [
+      `👤 <b>ملف المستخدم #${u.id}</b>`,
+      `الاسم: <b>${escHtml(u.name)}</b> ${u.username ? `(@${escHtml(u.username)})` : ''}`,
+      `الحالة: ${u.banned ? `🚫 <b>محظور</b> (${escHtml(u.banReason || '—')})` : '✅ نشط'}`,
+      `💰 الرصيد: <b>${fmtMoney(u.balance)}</b> | ⭐ النقاط: <b>${u.points}</b>`,
+      `📈 إجمالي الأرباح: <b>${fmtMoney(u.totalEarned)}</b>`,
+      `📺 الإعلانات الكلية: <b>${u.adsTotal}</b> (اليوم: ${u.adsToday}) | ✅ المهام: <b>${u.completed}</b>`,
+      `🤝 الإحالات: <b>${u.friendsCount}</b> (أرباح الإحالة: ${fmtMoney(u.referralEarnings)})`,
+      `📅 الانضمام: ${fmtDate(u.joinedAt)} | آخر ظهور: ${fmtDate(u.lastSeen)}`,
+      u.adminNote ? `📝 ملاحظة: ${escHtml(u.adminNote)}` : '',
+    ].filter(Boolean).join('\n');
+    const kb = [];
+    if (adminCore.hasPerm(actor, 'users.balance')) {
+      kb.push([
+        { text: '➕ إضافة رصيد', callback_data: `adm:u:bal:${u.id}:add` },
+        { text: '➖ خصم رصيد', callback_data: `adm:u:bal:${u.id}:sub` },
+      ]);
+      kb.push([
+        { text: '⭐ إضافة/خصم نقاط', callback_data: `adm:u:pts:${u.id}` },
+        ...(adminCore.hasPerm(actor, 'users.reset') ? [{ text: '0️⃣ تصفير الرصيد', callback_data: `adm:u:reset:${u.id}` }] : []),
+      ]);
+    }
+    const row2 = [];
+    if (adminCore.hasPerm(actor, 'users.ban')) {
+      row2.push({ text: u.banned ? '🔓 فك الحظر' : '🚫 حظر المستخدم', callback_data: `adm:u:${u.banned ? 'unban' : 'ban'}:${u.id}` });
+    }
+    if (adminCore.hasPerm(actor, 'users.edit')) {
+      row2.push({ text: '✏️ تعديل ملاحظة', callback_data: `adm:u:note:${u.id}` });
+    }
+    if (row2.length) kb.push(row2);
+    kb.push([
+      { text: `🤝 إحالاته (${u.friendsCount})`, callback_data: `adm:refs:u:${u.id}` },
+      { text: '✉️ إرسال رسالة', callback_data: `adm:notify:one:${u.id}` },
+    ]);
+    if (adminCore.hasPerm(actor, '*')) {
+      kb.push([{ text: '🗑️ حذف الحساب نهائيًا (تأكيد مزدوج)', callback_data: `adm:u:del1:${u.id}` }]);
+    }
+    kb.push([{ text: '🔙 قائمة المستخدمين', callback_data: 'adm:users:all:1' }, { text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showTasks(chatId, messageId, actor) {
+    const { tasks } = await adminCore.execAdmin(actor, 'tasks.list');
+    const lines = tasks.slice(0, 15).map((t, i) => `${i + 1}. ${t.active ? '✅' : '⏸️'} [${t.type === 'cpa' ? 'CPA' : t.type}] <b>${escHtml(t.title)}</b> — ${fmtMoney(t.reward)} · دول: ${(t.countries || ['ALL']).join(',')}`);
+    const text = `🎯 <b>المهام وعروض CPA</b> (${tasks.length})\n\n${lines.join('\n') || 'لا توجد مهام بعد.'}`;
+    const kb = [];
+    if (adminCore.hasPerm(actor, 'tasks.manage')) {
+      kb.push([
+        { text: '➕ مهمة عادية', callback_data: 'adm:t:new:normal' },
+        { text: '🎯 عرض CPA جديد', callback_data: 'adm:t:new:cpa' },
+      ]);
+    }
+    for (const t of tasks.slice(0, 12)) {
+      kb.push([{ text: `${t.active ? '✅' : '⏸️'} ${t.title.slice(0, 26)} (${fmtMoney(t.reward)})`, callback_data: `adm:t:view:${t.id}` }]);
+    }
+    kb.push([{ text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showTaskCard(chatId, messageId, actor, taskId) {
+    const { tasks } = await adminCore.execAdmin(actor, 'tasks.list');
+    const t = tasks.find((x) => x.id === taskId);
+    if (!t) return showTasks(chatId, messageId, actor);
+    const cpaLine = t.cpaStats ? `\n📊 CPA: نقرات ${t.cpaStats.clicks} · مقبول ${t.cpaStats.approved + t.cpaStats.done} · مصروف ${fmtMoney(t.cpaStats.paidOut)} (${t.cpaStats.conversionRate}%)` : '';
+    const text = `🎯 <b>${escHtml(t.title)}</b>\nالنوع: <b>${t.type}</b> | الحالة: ${t.active ? '✅ مفعّلة' : '⏸️ متوقفة'}\n💰 المكافأة: <b>${fmtMoney(t.reward)}</b> | الحد اليومي: <b>${t.dailyLimit || 'غير محدود'}</b>\n🌍 الدول: <b>${(t.countries || ['ALL']).join(', ')}</b>\n🔗 الرابط: <code>${escHtml(t.url || '—')}</code>${cpaLine}\n📝 الوصف: ${escHtml((t.description || '').slice(0, 250))}`;
+    const kb = [
+      [
+        { text: t.active ? '⏸️ إيقاف' : '✅ تفعيل', callback_data: `adm:t:toggle:${t.id}` },
+        ...(adminCore.hasPerm(actor, 'tasks.manage') ? [
+          { text: '⬆️ أعلى', callback_data: `adm:t:up:${t.id}` },
+          { text: '⬇️ أسفل', callback_data: `adm:t:down:${t.id}` },
+        ] : []),
+      ],
+    ];
+    if (adminCore.hasPerm(actor, 'tasks.manage')) {
+      kb.push([
+        { text: '💰 تعديل المكافأة', callback_data: `adm:t:edit:${t.id}:reward` },
+        { text: '🌍 تعديل الدول', callback_data: `adm:t:edit:${t.id}:countries` },
+      ]);
+      kb.push([{ text: '🗑️ حذف المهمة', callback_data: `adm:t:del1:${t.id}` }]);
+    }
+    kb.push([{ text: '🔙 المهام', callback_data: 'adm:tasks:list' }, { text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showWithdrawals(chatId, messageId, actor, status = 'pending') {
+    const { withdrawals } = await adminCore.execAdmin(actor, 'withdrawals.list', { status, limit: 10 });
+    const titleMap = { pending: '⏳ المعلقة', approved: '✅ المقبولة', rejected: '❌ المرفوضة' };
+    const lines = withdrawals.map((w) => `• <b>${fmtMoney(w.amount)}</b> — ${escHtml(w.userName || `#${w.userId}`)} (<code>${w.userId}</code>)\n  ${escHtml(w.method)} · <code>${escHtml(String(w.address || '').slice(0, 28))}</code>`);
+    const text = `💸 <b>السحوبات (${titleMap[status] || status})</b> — ${withdrawals.length}\n\n${lines.join('\n') || 'لا توجد طلبات في هذه القائمة.'}`;
+    const kb = [
+      [
+        { text: '⏳ المعلقة', callback_data: 'adm:wd:pending' },
+        { text: '✅ المقبولة', callback_data: 'adm:wd:approved' },
+        { text: '❌ المرفوضة', callback_data: 'adm:wd:rejected' },
+      ],
+    ];
+    if (status === 'pending' && adminCore.hasPerm(actor, 'withdrawals.decide')) {
+      for (const w of withdrawals.slice(0, 8)) {
+        kb.push([
+          { text: `✅ قبول ${fmtMoney(w.amount)} (#${w.userId})`, callback_data: `adm:wd:ok1:${w.id}` },
+          { text: '❌ رفض + إرجاع', callback_data: `adm:wd:rej:${w.id}` },
+        ]);
+      }
+    }
+    kb.push([{ text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showSettings(chatId, messageId, actor) {
+    const { settings: s } = await adminCore.execAdmin(actor, 'settings.get');
+    const text = [
+      '⚙️ <b>الإعدادات العامة ووضع الصيانة</b>',
+      '',
+      `💵 الحد الأدنى للسحب: <b>${fmtMoney(s.minWithdraw)}</b>`,
+      `📺 شرط إعلانات السحب: <b>${s.withdrawAdsRequired}</b> مشاهدة (عند ≥ ${fmtMoney(s.withdrawAdsThreshold)})`,
+      `🎁 الترحيب: <b>${fmtMoney(s.welcomeBonus)}</b> | 🤝 الإحالة: <b>${fmtMoney(s.referralReward)}</b> (${s.referralCommissionPct}%)`,
+      `📺 مكافأة الإعلان: <b>${fmtMoney(s.adsReward)}</b> | الحد اليومي: <b>${s.adsDailyLimit}</b>`,
+      '',
+      `📝 التسجيل: ${s.registrationEnabled ? '✅ مفعّل' : '🔴 متوقف'}`,
+      `💸 السحب: ${s.withdrawEnabled ? '✅ مفعّل' : '🔴 متوقف'}`,
+      `🎯 المهام: ${s.tasksEnabled ? '✅ مفعّلة' : '🔴 متوقفة'}`,
+      `🛠️ وضع الصيانة: ${s.maintenanceEnabled ? '🟠 مفعّل' : '✅ غير مفعّل'}`,
+      `💬 رسالة الصيانة: <i>${escHtml(s.maintenanceMessage)}</i>`,
+    ].join('\n');
+    const kb = [];
+    if (adminCore.hasPerm(actor, 'settings.manage')) {
+      kb.push([
+        { text: s.registrationEnabled ? '🔴 إيقاف التسجيل' : '✅ تفعيل التسجيل', callback_data: `adm:set:tog:registrationEnabled:${s.registrationEnabled ? 0 : 1}` },
+        { text: s.withdrawEnabled ? '🔴 إيقاف السحب' : '✅ تفعيل السحب', callback_data: `adm:set:tog:withdrawEnabled:${s.withdrawEnabled ? 0 : 1}` },
+      ]);
+      kb.push([
+        { text: s.tasksEnabled ? '🔴 إيقاف المهام' : '✅ تفعيل المهام', callback_data: `adm:set:tog:tasksEnabled:${s.tasksEnabled ? 0 : 1}` },
+        { text: s.maintenanceEnabled ? '✅ إنهاء الصيانة' : '🛠️ تفعيل الصيانة', callback_data: `adm:set:tog:maintenanceEnabled:${s.maintenanceEnabled ? 0 : 1}` },
+      ]);
+      kb.push([
+        { text: '💵 الحد الأدنى للسحب', callback_data: 'adm:set:ask:minWithdraw' },
+        { text: '📺 شرط 3000 إعلان', callback_data: 'adm:set:ask:withdrawAdsRequired' },
+      ]);
+      kb.push([
+        { text: '🤝 مكافأة الإحالة', callback_data: 'adm:set:ask:referralReward' },
+        { text: '💬 رسالة الصيانة', callback_data: 'adm:set:ask:maintenanceMessage' },
+      ]);
+    }
+    kb.push([{ text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showAdmins(chatId, messageId, actor) {
+    const { admins } = await adminCore.execAdmin(actor, 'admins.list');
+    const lines = admins.map((a) => `• <b>${escHtml(a.name)}</b> (<code>${a.tgId}</code>) — <b>${escHtml(a.roleLabel)}</b>${a.isEnvOwner ? ' 🔒' : ''}`);
+    const text = `👑 <b>الأدمن والصلاحيات</b> (${admins.length})\n\n${lines.join('\n') || 'لا يوجد.'}\n\nالأدوار المتاحة: <code>owner</code>, <code>admin</code>, <code>moderator</code>, <code>support</code>`;
+    const kb = [[{ text: '➕ إضافة أدمن / تغيير دور', callback_data: 'adm:admins:add' }]];
+    for (const a of admins.filter((x) => !x.isEnvOwner).slice(0, 10)) {
+      kb.push([{ text: `🗑️ إزالة ${a.name} (#${a.tgId})`, callback_data: `adm:admins:rm1:${a.tgId}` }]);
+    }
+    kb.push([{ text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+    return sendOrEdit(chatId, messageId, text, kb);
+  }
+
+  async function showAudit(chatId, messageId, actor) {
+    const { logs } = await adminCore.execAdmin(actor, 'audit.list', { limit: 15 });
+    const lines = logs.map((l) => `• [${l.channel === 'bot' ? '🤖' : '🌐'}] <b>${escHtml(l.action)}</b> بواسطة <b>${escHtml(l.actorName)}</b> (${l.actorRole})\n  هدف: <code>${escHtml(l.targetId || '—')}</code>${l.reason ? ` · سبب: ${escHtml(l.reason)}` : ''} · ${fmtDate(l.at)}`);
+    const text = `📜 <b>سجل التدقيق الإداري (آخر 15 إجراء)</b>\n\n${lines.join('\n') || 'لا توجد سجلات بعد.'}`;
+    return sendOrEdit(chatId, messageId, text, [
+      [{ text: '🔄 تحديث', callback_data: 'adm:audit' }, { text: '🏠 الرئيسية', callback_data: 'adm:home' }],
+    ]);
+  }
+
+  /* ───────────── Command & Message Entrypoint ───────────── */
+  async function handleMessage(m) {
+    const uid = m.from?.id;
+    const chatId = m.chat?.id;
+    const txt = String(m.text || '').trim();
+    if (!uid || !chatId) return false;
+
+    if (/^\/admin(?:@\w+)?$/i.test(txt)) {
+      const actor = await adminCore.resolveAdminByTgId(uid);
+      if (!actor) {
+        await tgCall('sendMessage', { chat_id: chatId, text: '⛔ غير مصرح لك بالوصول إلى لوحة الإدارة.' }).catch(() => {});
+        return true;
+      }
+      await showHome(chatId, null, actor);
+      return true;
+    }
+
+    const sess = getSession(uid);
+    if (!sess) return false;
+
+    const actor = await adminCore.resolveAdminByTgId(uid);
+    if (!actor) { clearSession(uid); return false; }
+
+    if (txt === '/cancel' || txt === 'إلغاء') {
+      clearSession(uid);
+      await showHome(chatId, null, actor);
+      return true;
+    }
+
+    try {
+      if (sess.step === 'u_search') {
+        clearSession(uid);
+        await showUsers(chatId, null, actor, 'all', 1, txt);
+        return true;
+      }
+      if (sess.step === 'u_bal_amt') {
+        const amt = Number(txt);
+        if (!Number.isFinite(amt) || amt <= 0) {
+          await tgCall('sendMessage', { chat_id: chatId, text: '⚠️ أدخل رقمًا موجبًا صحيحًا (أو أرسل «إلغاء»).' });
+          return true;
+        }
+        setSession(uid, { ...sess, step: 'u_bal_reason', amount: sess.mode === 'sub' ? -amt : amt });
+        await tgCall('sendMessage', { chat_id: chatId, text: '📝 اكتب <b>سبب</b> هذا التعديل (إلزامي للتسجيل في سجل التدقيق):', parse_mode: 'HTML' });
+        return true;
+      }
+      if (sess.step === 'u_bal_reason') {
+        clearSession(uid);
+        const res = await adminCore.execAdmin(actor, 'users.balance', { id: sess.targetUid, amount: sess.amount, reason: txt, kind: sess.kind || 'balance' });
+        await tgCall('sendMessage', { chat_id: chatId, text: `✅ تم التحديث بنجاح. الرصيد الحالي: <b>${fmtMoney(res.balance)}</b>`, parse_mode: 'HTML' });
+        await showUserCard(chatId, null, actor, sess.targetUid);
+        return true;
+      }
+      if (sess.step === 'u_pts') {
+        const parts = txt.split(/\s+/);
+        const delta = Number(parts[0]);
+        const reason = parts.slice(1).join(' ').trim();
+        if (!Number.isFinite(delta) || delta === 0 || !reason) {
+          await tgCall('sendMessage', { chat_id: chatId, text: '⚠️ الصيغة: <code>+100 مكافأة نشاط</code> أو <code>-50 تصحيح</code>', parse_mode: 'HTML' });
+          return true;
+        }
+        clearSession(uid);
+        const res = await adminCore.execAdmin(actor, 'users.balance', { id: sess.targetUid, amount: delta, reason, kind: 'points' });
+        await tgCall('sendMessage', { chat_id: chatId, text: `✅ النقاط الحالية: <b>${res.points}</b>`, parse_mode: 'HTML' });
+        await showUserCard(chatId, null, actor, sess.targetUid);
+        return true;
+      }
+      if (sess.step === 'u_ban_reason') {
+        clearSession(uid);
+        await adminCore.execAdmin(actor, 'users.ban', { id: sess.targetUid, banned: true, reason: txt });
+        await tgCall('sendMessage', { chat_id: chatId, text: '🚫 تم حظر المستخدم وتسجيل الإجراء.' });
+        await showUserCard(chatId, null, actor, sess.targetUid);
+        return true;
+      }
+      if (sess.step === 'u_note') {
+        clearSession(uid);
+        await adminCore.execAdmin(actor, 'users.edit', { id: sess.targetUid, adminNote: txt });
+        await showUserCard(chatId, null, actor, sess.targetUid);
+        return true;
+      }
+      if (sess.step === 'u_del_confirm') {
+        clearSession(uid);
+        if (txt.trim() !== String(sess.targetUid)) {
+          await tgCall('sendMessage', { chat_id: chatId, text: '❌ لم يتطابق المعرّف. تم إلغاء الحذف.' });
+          return true;
+        }
+        await adminCore.execAdmin(actor, 'users.delete', { id: sess.targetUid, confirmId: txt.trim(), confirmDouble: true, reason: 'حذف من البوت بتأكيد مزدوج' });
+        await tgCall('sendMessage', { chat_id: chatId, text: `🗑️ تم حذف الحساب <code>${sess.targetUid}</code> نهائيًا.`, parse_mode: 'HTML' });
+        await showHome(chatId, null, actor);
+        return true;
+      }
+      if (sess.step === 'wd_rej_reason') {
+        clearSession(uid);
+        const r = await adminCore.execAdmin(actor, 'withdrawals.decide', { id: sess.wdId, decision: 'reject', reason: txt });
+        await tgCall('sendMessage', { chat_id: chatId, text: `❌ تم رفض السحب وإرجاع <b>${fmtMoney(r.refunded)}</b> تلقائيًا لرصيد المستخدم.`, parse_mode: 'HTML' });
+        await showWithdrawals(chatId, null, actor, 'pending');
+        return true;
+      }
+      if (sess.step === 't_new') {
+        // Format: العنوان | المكافأة | الرابط | الدول (ALL) | الحد اليومي (0) | الوصف
+        const p = txt.split('|').map((s) => s.trim());
+        if (p.length < 3) {
+          await tgCall('sendMessage', { chat_id: chatId, text: '⚠️ أرسل البيانات مفصولة بـ | كالتالي:\n<code>العنوان | المكافأة | الرابط | ALL | 0 | خطوات التنفيذ</code>', parse_mode: 'HTML' });
+          return true;
+        }
+        clearSession(uid);
+        await adminCore.execAdmin(actor, 'tasks.save', {
+          type: sess.taskType,
+          check: sess.taskType === 'cpa' ? 'cpa' : '',
+          title: p[0],
+          reward: Number(p[1]),
+          url: p[2],
+          countries: p[3] || 'ALL',
+          dailyLimit: Number(p[4] || 0),
+          description: p[5] || p[0],
+          minutes: sess.taskType === 'cpa' ? 3 : 1,
+        });
+        await tgCall('sendMessage', { chat_id: chatId, text: '✅ تم حفظ المهمة بنجاح وتظهر فورًا في المتصفح والتطبيق.' });
+        await showTasks(chatId, null, actor);
+        return true;
+      }
+      if (sess.step === 't_edit_field') {
+        clearSession(uid);
+        const { tasks } = await adminCore.execAdmin(actor, 'tasks.list');
+        const cur = tasks.find((x) => x.id === sess.taskId);
+        if (!cur) return true;
+        const next = { ...cur };
+        if (sess.field === 'reward') next.reward = Number(txt);
+        else if (sess.field === 'countries') next.countries = txt;
+        await adminCore.execAdmin(actor, 'tasks.save', next);
+        await showTaskCard(chatId, null, actor, sess.taskId);
+        return true;
+      }
+      if (sess.step === 'set_val') {
+        clearSession(uid);
+        const val = sess.key === 'maintenanceMessage' ? txt : Number(txt);
+        await adminCore.execAdmin(actor, 'settings.save', { [sess.key]: val });
+        await showSettings(chatId, null, actor);
+        return true;
+      }
+      if (sess.step === 'notify_text') {
+        const previewRes = await adminCore.execAdmin(actor, 'notify.preview', { target: sess.target, userId: sess.targetUid, segment: sess.segment, text: txt });
+        const pr = previewRes.preview;
+        setSession(uid, { ...sess, step: 'notify_confirm', text: pr.text });
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: `👁️ <b>معاينة الإشعار قبل الإرسال</b>\n\n🎯 الفئة: <b>${escHtml(pr.label)}</b>\n👥 عدد المستلمين: <b>${pr.count}</b>\n\n💬 النص:\n${escHtml(pr.text)}`,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '🚀 تأكيد وإرسال الآن', callback_data: 'adm:notify:go' }, { text: '❌ إلغاء', callback_data: 'adm:home' }],
+            ],
+          },
+        });
+        return true;
+      }
+      if (sess.step === 'admins_add') {
+        const parts = txt.split(/\s+/);
+        const tgId = parts[0], role = (parts[1] || 'support').toLowerCase(), name = parts.slice(2).join(' ') || `أدمن #${tgId}`;
+        clearSession(uid);
+        await adminCore.execAdmin(actor, 'admins.add', { tgId, role, name });
+        await tgCall('sendMessage', { chat_id: chatId, text: `✅ تم حفظ الأدمن <code>${escHtml(tgId)}</code> بدور <b>${escHtml(role)}</b>.`, parse_mode: 'HTML' });
+        await showAdmins(chatId, null, actor);
+        return true;
+      }
+    } catch (e) {
+      await tgCall('sendMessage', { chat_id: chatId, text: `⚠️ ${escHtml(e.extra?.message || e.message || 'حدث خطأ')}`, parse_mode: 'HTML' }).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  /* ───────────── Callback Query Entrypoint (adm:*) ───────────── */
+  async function handleCallback(cb) {
+    const data = String(cb.data || '');
+    if (!data.startsWith('adm:')) return false;
+
+    const uid = cb.from?.id;
+    const chatId = cb.message?.chat?.id || uid;
+    const msgId = cb.message?.message_id;
+    const actor = await adminCore.resolveAdminByTgId(uid);
+    if (!actor) {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: '⛔ غير مصرح لك.', show_alert: true }).catch(() => {});
+      return true;
+    }
+
+    const parts = data.split(':');
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
+
+      if (data === 'adm:home') return showHome(chatId, msgId, actor), true;
+      if (data === 'adm:stats') return showStats(chatId, msgId, actor), true;
+      if (data === 'adm:audit') return showAudit(chatId, msgId, actor), true;
+
+      // Users
+      if (parts[1] === 'users') return showUsers(chatId, msgId, actor, parts[2] || 'all', Number(parts[3] || 1)), true;
+      if (data === 'adm:u:search') {
+        setSession(uid, { step: 'u_search' });
+        await tgCall('sendMessage', { chat_id: chatId, text: '🔎 أرسل معرّف المستخدم (ID) أو اسمه أو اسم المستخدم للبحث (أو «إلغاء»):' });
+        return true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'view') return showUserCard(chatId, msgId, actor, Number(parts[3])), true;
+      if (parts[1] === 'u' && parts[2] === 'bal') {
+        setSession(uid, { step: 'u_bal_amt', targetUid: Number(parts[3]), mode: parts[4], kind: 'balance' });
+        await tgCall('sendMessage', { chat_id: chatId, text: `💰 أدخل المبلغ بالدولار (${parts[4] === 'sub' ? 'خصم' : 'إضافة'}) للمستخدم #${parts[3]}:` });
+        return true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'pts') {
+        setSession(uid, { step: 'u_pts', targetUid: Number(parts[3]) });
+        await tgCall('sendMessage', { chat_id: chatId, text: '⭐ أرسل عدد النقاط والسبب (مثال: <code>+100 مكافأة</code> أو <code>-20 تصحيح</code>):', parse_mode: 'HTML' });
+        return true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'reset') {
+        await sendOrEdit(chatId, msgId, `⚠️ هل أنت متأكد من <b>تصفير رصيد</b> المستخدم <code>#${parts[3]}</code> إلى $0.00؟`, [
+          [{ text: '✅ نعم، صفّر الرصيد', callback_data: `adm:u:reset2:${parts[3]}` }, { text: '❌ إلغاء', callback_data: `adm:u:view:${parts[3]}` }],
+        ]);
+        return true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'reset2') {
+        await adminCore.execAdmin(actor, 'users.resetBalance', { id: Number(parts[3]), reason: 'تصفير من لوحة البوت' });
+        return showUserCard(chatId, msgId, actor, Number(parts[3])), true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'ban') {
+        setSession(uid, { step: 'u_ban_reason', targetUid: Number(parts[3]) });
+        await tgCall('sendMessage', { chat_id: chatId, text: `🚫 اكتب سبب حظر المستخدم #${parts[3]}:` });
+        return true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'unban') {
+        await adminCore.execAdmin(actor, 'users.ban', { id: Number(parts[3]), banned: false, reason: 'فك حظر من البوت' });
+        return showUserCard(chatId, msgId, actor, Number(parts[3])), true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'note') {
+        setSession(uid, { step: 'u_note', targetUid: Number(parts[3]) });
+        await tgCall('sendMessage', { chat_id: chatId, text: '✏️ اكتب الملاحظة الإدارية الجديدة للمستخدم:' });
+        return true;
+      }
+      if (parts[1] === 'u' && parts[2] === 'del1') {
+        setSession(uid, { step: 'u_del_confirm', targetUid: Number(parts[3]) });
+        await tgCall('sendMessage', { chat_id: chatId, text: `⚠️ <b>تأكيد مزدوج لحذف الحساب نهائيًا</b>\nأعد كتابة المعرّف <code>${parts[3]}</code> لتأكيد الحذف النهائي (أو أرسل «إلغاء»):`, parse_mode: 'HTML' });
+        return true;
+      }
+
+      // Tasks & CPA
+      if (data === 'adm:tasks:list') return showTasks(chatId, msgId, actor), true;
+      if (parts[1] === 't' && parts[2] === 'view') return showTaskCard(chatId, msgId, actor, parts[3]), true;
+      if (parts[1] === 't' && parts[2] === 'toggle') {
+        await adminCore.execAdmin(actor, 'tasks.toggle', { id: parts[3] });
+        return showTaskCard(chatId, msgId, actor, parts[3]), true;
+      }
+      if (parts[1] === 't' && (parts[2] === 'up' || parts[2] === 'down')) {
+        await adminCore.execAdmin(actor, 'tasks.reorder', { id: parts[3], direction: parts[2] });
+        return showTasks(chatId, msgId, actor), true;
+      }
+      if (parts[1] === 't' && parts[2] === 'new') {
+        setSession(uid, { step: 't_new', taskType: parts[3] });
+        const ex = parts[3] === 'cpa'
+          ? 'عرض تطبيق | 1.50 | https://partner.com/?subid={click_id} | ALL | 0 | حمّل التطبيق وسجّل'
+          : 'انضم للقناة | 0.25 | https://t.me/channel | ALL | 0 | انضم للقناة الرسمية';
+        await tgCall('sendMessage', { chat_id: chatId, text: `➕ أرسل بيانات ${parts[3] === 'cpa' ? 'عرض CPA' : 'المهمة'} مفصولة بـ |:\n<code>${ex}</code>`, parse_mode: 'HTML' });
+        return true;
+      }
+      if (parts[1] === 't' && parts[2] === 'edit') {
+        setSession(uid, { step: 't_edit_field', taskId: parts[3], field: parts[4] });
+        await tgCall('sendMessage', { chat_id: chatId, text: parts[4] === 'reward' ? '💰 أرسل قيمة المكافأة الجديدة بالدولار:' : '🌍 أرسل الدول المسموحة (مثال: <code>ALL</code> أو <code>MA,SA,EG</code>):', parse_mode: 'HTML' });
+        return true;
+      }
+      if (parts[1] === 't' && parts[2] === 'del1') {
+        await sendOrEdit(chatId, msgId, `⚠️ هل أنت متأكد من حذف المهمة <code>${escHtml(parts[3])}</code> نهائيًا؟`, [
+          [{ text: '🗑️ نعم، احذف', callback_data: `adm:t:del2:${parts[3]}` }, { text: '❌ إلغاء', callback_data: `adm:t:view:${parts[3]}` }],
+        ]);
+        return true;
+      }
+      if (parts[1] === 't' && parts[2] === 'del2') {
+        await adminCore.execAdmin(actor, 'tasks.delete', { id: parts[3] });
+        return showTasks(chatId, msgId, actor), true;
+      }
+
+      // Withdrawals
+      if (parts[1] === 'wd' && ['pending', 'approved', 'rejected'].includes(parts[2])) return showWithdrawals(chatId, msgId, actor, parts[2]), true;
+      if (parts[1] === 'wd' && parts[2] === 'ok1') {
+        await sendOrEdit(chatId, msgId, `✅ تأكيد الموافقة على طلب السحب <code>${escHtml(parts[3])}</code>؟`, [
+          [{ text: '✅ تأكيد الدفع', callback_data: `adm:wd:ok2:${parts[3]}` }, { text: '❌ إلغاء', callback_data: 'adm:wd:pending' }],
+        ]);
+        return true;
+      }
+      if (parts[1] === 'wd' && parts[2] === 'ok2') {
+        await adminCore.execAdmin(actor, 'withdrawals.decide', { id: parts[3], decision: 'approve', reason: 'تمت الموافقة من البوت' });
+        return showWithdrawals(chatId, msgId, actor, 'pending'), true;
+      }
+      if (parts[1] === 'wd' && parts[2] === 'rej') {
+        setSession(uid, { step: 'wd_rej_reason', wdId: parts[3] });
+        await tgCall('sendMessage', { chat_id: chatId, text: '❌ اكتب سبب رفض السحب (سيُعاد الرصيد تلقائيًا للمستخدم):' });
+        return true;
+      }
+
+      // Referrals
+      if (data === 'adm:refs:home') {
+        const r = await adminCore.execAdmin(actor, 'referrals.overview');
+        const top = r.top.slice(0, 8).map((x, i) => `${i + 1}. <b>${escHtml(x.name)}</b> (<code>${x.id}</code>) — <b>${x.count}</b> إحالة (${fmtMoney(x.earned)})`).join('\n') || 'لا يوجد.';
+        const text = `🤝 <b>نظام الإحالات</b>\nمكافأة الإحالة: <b>${fmtMoney(r.referralReward)}</b> | النسبة: <b>${r.referralCommissionPct}%</b>\nإجمالي المُحالين: <b>${r.totalInvited}</b>\n\n🏆 <b>أعلى المحيلين:</b>\n${top}`;
+        const kb = [];
+        if (adminCore.hasPerm(actor, 'referrals.manage')) {
+          kb.push([
+            { text: '💰 تعديل مكافأة الإحالة', callback_data: 'adm:set:ask:referralReward' },
+            { text: '📊 تعديل نسبة الإحالة %', callback_data: 'adm:set:ask:referralCommissionPct' },
+          ]);
+        }
+        kb.push([{ text: '🏠 الرئيسية', callback_data: 'adm:home' }]);
+        return sendOrEdit(chatId, msgId, text, kb), true;
+      }
+      if (parts[1] === 'refs' && parts[2] === 'u') {
+        const r = await adminCore.execAdmin(actor, 'referrals.user', { id: Number(parts[3]) });
+        const lines = r.referrals.slice(0, 12).map((x) => `• ${escHtml(x.name)} (<code>${x.id}</code>) · مهام: ${x.completed} · ${fmtMoney(x.balance)}`).join('\n') || 'لا توجد إحالات.';
+        return sendOrEdit(chatId, msgId, `🤝 <b>إحالات ${escHtml(r.user.name)}</b> (${r.referrals.length})\n\n${lines}`, [
+          [{ text: '🔙 ملف المستخدم', callback_data: `adm:u:view:${parts[3]}` }, { text: '🏠 الرئيسية', callback_data: 'adm:home' }],
+        ]), true;
+      }
+
+      // Settings
+      if (data === 'adm:set:home') return showSettings(chatId, msgId, actor), true;
+      if (parts[1] === 'set' && parts[2] === 'tog') {
+        await adminCore.execAdmin(actor, 'settings.save', { [parts[3]]: parts[4] === '1' });
+        return showSettings(chatId, msgId, actor), true;
+      }
+      if (parts[1] === 'set' && parts[2] === 'ask') {
+        setSession(uid, { step: 'set_val', key: parts[3] });
+        await tgCall('sendMessage', { chat_id: chatId, text: `✏️ أرسل القيمة الجديدة للحقل <code>${escHtml(parts[3])}</code>:`, parse_mode: 'HTML' });
+        return true;
+      }
+
+      // Notifications
+      if (data === 'adm:notify:home') {
+        return sendOrEdit(chatId, msgId, '📢 <b>إرسال الإشعارات</b>\nاختر الفئة المستهدفة (ستظهر معاينة قبل الإرسال):', [
+          [{ text: '🌍 جميع المستخدمين', callback_data: 'adm:notify:all' }],
+          [{ text: '⚡ النشطون (24 ساعة)', callback_data: 'adm:notify:seg:active_24h' }, { text: '💰 رصيد ≥ $5', callback_data: 'adm:notify:seg:rich_5' }],
+          [{ text: '⛏️ المعدّنون النشطون', callback_data: 'adm:notify:seg:miners' }, { text: '🆕 جدد اليوم', callback_data: 'adm:notify:seg:new_today' }],
+          [{ text: '🏠 الرئيسية', callback_data: 'adm:home' }],
+        ]), true;
+      }
+      if (data === 'adm:notify:all') {
+        setSession(uid, { step: 'notify_text', target: 'all' });
+        await tgCall('sendMessage', { chat_id: chatId, text: '✍️ اكتب نص الإشعار لجميع المستخدمين:' });
+        return true;
+      }
+      if (parts[1] === 'notify' && parts[2] === 'seg') {
+        setSession(uid, { step: 'notify_text', target: 'segment', segment: parts[3] });
+        await tgCall('sendMessage', { chat_id: chatId, text: '✍️ اكتب نص الإشعار للفئة المحددة:' });
+        return true;
+      }
+      if (parts[1] === 'notify' && parts[2] === 'one') {
+        setSession(uid, { step: 'notify_text', target: 'single', targetUid: Number(parts[3]) });
+        await tgCall('sendMessage', { chat_id: chatId, text: `✍️ اكتب نص الرسالة للمستخدم #${parts[3]}:` });
+        return true;
+      }
+      if (data === 'adm:notify:go') {
+        const s = getSession(uid);
+        if (!s || s.step !== 'notify_confirm') return showHome(chatId, msgId, actor), true;
+        clearSession(uid);
+        const res = await adminCore.execAdmin(actor, 'notify.send', { target: s.target, userId: s.targetUid, segment: s.segment, text: s.text });
+        return sendOrEdit(chatId, msgId, `✅ <b>تم إرسال الإشعار</b>\nالفئة: ${escHtml(res.label)}\nوصلت إلى: <b>${res.sent}</b> / ${res.total} (فشل: ${res.failed})`, [
+          [{ text: '🏠 الرئيسية', callback_data: 'adm:home' }],
+        ]), true;
+      }
+
+      // Admins (Owner only)
+      if (data === 'adm:admins:list') return showAdmins(chatId, msgId, actor), true;
+      if (data === 'adm:admins:add') {
+        setSession(uid, { step: 'admins_add' });
+        await tgCall('sendMessage', { chat_id: chatId, text: '👑 أرسل معرّف تيليجرام والدور والاسم:\n<code>123456789 admin أحمد</code>\nالأدوار: <code>owner</code> / <code>admin</code> / <code>moderator</code> / <code>support</code>', parse_mode: 'HTML' });
+        return true;
+      }
+      if (parts[1] === 'admins' && parts[2] === 'rm1') {
+        await sendOrEdit(chatId, msgId, `⚠️ هل أنت متأكد من إزالة صلاحية الأدمن عن <code>${escHtml(parts[3])}</code>؟`, [
+          [{ text: '🗑️ نعم، إزالة', callback_data: `adm:admins:rm2:${parts[3]}` }, { text: '❌ إلغاء', callback_data: 'adm:admins:list' }],
+        ]);
+        return true;
+      }
+      if (parts[1] === 'admins' && parts[2] === 'rm2') {
+        await adminCore.execAdmin(actor, 'admins.remove', { tgId: parts[3] });
+        return showAdmins(chatId, msgId, actor), true;
+      }
+    } catch (e) {
+      await tgCall('sendMessage', { chat_id: chatId, text: `⚠️ ${escHtml(e.extra?.message || e.message || 'خطأ غير متوقع')}`, parse_mode: 'HTML' }).catch(() => {});
+    }
+    return true;
+  }
+
+  return { handleMessage, handleCallback };
+}
+
+module.exports = { createAdminBot };
+
+  return module.exports;
+})();
+const { createAdminBot } = __ADMIN_BOT_MOD;
+
+const ADMIN_WEB_HTML = "<!doctype html>\n<html lang=\"ar\" dir=\"rtl\">\n<head>\n<meta charset=\"utf-8\"/>\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"/>\n<title>Money Slayer — لوحة الإدارة الموحّدة</title>\n<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\"/>\n<link href=\"https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap\" rel=\"stylesheet\"/>\n<style>\n:root{\n  --bg:#070d19;--s1:#0f172a;--s2:#152038;--s3:#1c2b4a;--ln:rgba(148,179,230,.15);\n  --tx:#f1f5f9;--mu:#94a3b8;--gold:#fbbf24;--gold2:#f59e0b;--em:#10b981;--rd:#ef4444;--bl:#38bdf8;--vi:#a78bfa;\n  --r:16px;--f:'Cairo',system-ui,-apple-system,sans-serif;\n}\n*{box-sizing:border-box;margin:0;padding:0;font-family:var(--f)}\nbody{background:radial-gradient(ellipse 80% 45% at 50% -10%,rgba(251,191,36,.12),transparent),var(--bg);color:var(--tx);min-height:100vh;line-height:1.55}\nbutton,input,select,textarea{font-family:inherit;color:inherit;outline:none}\nbutton{cursor:pointer;border:none;background:none}\n.hidden{display:none!important}\n.ltr{direction:ltr;unicode-bidi:bidi-override;display:inline-block}\n\n/* Login */\n.login-wrap{min-height:100vh;display:grid;place-items:center;padding:20px}\n.login-card{width:100%;max-width:410px;background:var(--s1);border:1px solid var(--ln);border-radius:24px;padding:28px 24px;box-shadow:0 24px 60px rgba(0,0,0,.5)}\n.login-logo{width:56px;height:56px;border-radius:16px;background:linear-gradient(135deg,var(--gold),var(--gold2));color:#1a1003;display:grid;place-items:center;font-weight:900;font-size:24px;margin:0 auto 14px}\n.login-card h1{text-align:center;font-size:21px;font-weight:800;margin-bottom:4px}\n.login-card p{text-align:center;color:var(--mu);font-size:13px;margin-bottom:20px}\n\n/* Layout */\n.app{display:grid;grid-template-columns:250px 1fr;min-height:100vh}\n.side{background:var(--s1);border-inline-end:1px solid var(--ln);padding:18px 14px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh;overflow-y:auto}\n.brand{display:flex;align-items:center;gap:10px;padding:8px 10px 16px;border-bottom:1px solid var(--ln);margin-bottom:8px}\n.brand-ic{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,var(--gold),var(--gold2));color:#1c1104;display:grid;place-items:center;font-weight:900;font-size:18px;flex:none}\n.brand b{font-size:15px;display:block}\n.brand small{font-size:11.5px;color:var(--gold)}\n.nav-btn{width:100%;text-align:right;padding:11px 13px;border-radius:12px;font-size:14px;font-weight:700;color:var(--mu);display:flex;align-items:center;gap:10px;transition:.15s}\n.nav-btn:hover{background:var(--s2);color:var(--tx)}\n.nav-btn.on{background:linear-gradient(90deg,rgba(251,191,36,.18),rgba(251,191,36,.04));color:var(--gold);border:1px solid rgba(251,191,36,.28)}\n.side-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--ln)}\n.main{padding:22px;max-width:1280px;width:100%;margin:0 auto}\n.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap}\n.topbar h2{font-size:21px;font-weight:800}\n.menu-toggle{display:none;background:var(--s2);border:1px solid var(--ln);padding:8px 12px;border-radius:10px;font-weight:700}\n\n/* Cards & Grids */\n.grid{display:grid;gap:14px}\n.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g3{grid-template-columns:repeat(3,minmax(0,1fr))}\n.g2{grid-template-columns:repeat(2,minmax(0,1fr))}\n.card{background:var(--s1);border:1px solid var(--ln);border-radius:var(--r);padding:16px}\n.kpi small{color:var(--mu);font-size:12.5px;display:block}\n.kpi b{font-size:24px;font-weight:900;display:block;margin-top:4px;color:var(--gold)}\n.kpi.em b{color:var(--em)}.kpi.bl b{color:var(--bl)}.kpi.rd b{color:var(--rd)}.kpi.vi b{color:var(--vi)}\n.kpi span{font-size:11.5px;color:var(--mu)}\n\n/* Inputs & Buttons */\n.fld{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}\n.fld label{font-size:12.5px;color:var(--mu);font-weight:700}\n.in{width:100%;background:var(--s2);border:1px solid var(--ln);border-radius:11px;padding:10px 12px;font-size:13.5px}\n.in:focus{border-color:var(--gold)}\ntextarea.in{min-height:86px;resize:vertical}\n.btn{padding:9px 15px;border-radius:11px;font-size:13px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--s2);border:1px solid var(--ln);transition:.15s}\n.btn:hover{filter:brightness(1.12)}\n.btn.pri{background:linear-gradient(135deg,var(--gold),var(--gold2));color:#1c1104;border:none;font-weight:800}\n.btn.em{background:rgba(16,185,129,.16);color:#34d399;border-color:rgba(16,185,129,.35)}\n.btn.rd{background:rgba(239,68,68,.16);color:#f87171;border-color:rgba(239,68,68,.35)}\n.btn.bl{background:rgba(56,189,248,.16);color:#7dd3fc;border-color:rgba(56,189,248,.35)}\n.btn.sm{padding:6px 10px;font-size:12px;border-radius:9px}\n.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n\n/* Tables */\n.tbl-wrap{overflow-x:auto}\ntable{width:100%;border-collapse:collapse;font-size:13px}\nth,td{padding:10px 10px;text-align:right;border-bottom:1px solid var(--ln);vertical-align:middle}\nth{color:var(--mu);font-weight:700;font-size:12px;white-space:nowrap}\n.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:800;background:var(--s2);color:var(--mu)}\n.pill.ok{background:rgba(16,185,129,.16);color:#34d399}\n.pill.warn{background:rgba(251,191,36,.16);color:var(--gold)}\n.pill.bad{background:rgba(239,68,68,.16);color:#f87171}\n.pill.bl{background:rgba(56,189,248,.16);color:#7dd3fc}\n\n/* Toggle Switch */\n.tog{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:var(--s2);border:1px solid var(--ln);border-radius:12px}\n.tog input{width:20px;height:20px;accent-color:var(--gold)}\n\n/* Modal & Toast */\n.veil{position:fixed;inset:0;background:rgba(2,6,18,.78);backdrop-filter:blur(4px);display:grid;place-items:center;padding:16px;z-index:100}\n.modal{width:100%;max-width:560px;max-height:90vh;overflow-y:auto;background:var(--s1);border:1px solid var(--ln);border-radius:20px;padding:20px;box-shadow:0 24px 60px rgba(0,0,0,.6)}\n.modal h3{font-size:17px;font-weight:800;margin-bottom:12px}\n.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--s2);border:1px solid var(--gold);color:var(--tx);padding:10px 18px;border-radius:999px;font-size:13px;font-weight:700;z-index:200;box-shadow:0 12px 30px rgba(0,0,0,.5)}\n.toast.err{border-color:var(--rd);color:#fca5a5}\n\n@media (max-width:960px){\n  .app{grid-template-columns:1fr}\n  .side{position:fixed;inset-block:0;inset-inline-start:0;width:260px;z-index:90;transform:translateX(110%);transition:.2s}\n  .side.open{transform:translateX(0)}\n  .menu-toggle{display:inline-flex}\n  .g4,.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g2{grid-template-columns:1fr}\n  .main{padding:14px}\n}\n@media (max-width:520px){\n  .g4,.g3{grid-template-columns:1fr}\n}\n</style>\n</head>\n<body>\n\n<div id=\"loginView\" class=\"login-wrap\">\n  <form id=\"loginForm\" class=\"login-card\">\n    <div class=\"login-logo\">MS</div>\n    <h1>لوحة إدارة Money Slayer</h1>\n    <p>نفس البيانات والصلاحيات بين البوت والمتصفح</p>\n    <div class=\"fld\">\n      <label>اسم المستخدم (أو اتركه فارغًا عند الدخول بمعرّف تيليجرام)</label>\n      <input id=\"lUser\" class=\"in\" autocomplete=\"username\" placeholder=\"admin\"/>\n    </div>\n    <div class=\"fld\">\n      <label>معرّف تيليجرام للأدمن (اختياري للدخول بدور محدد)</label>\n      <input id=\"lTgId\" class=\"in ltr\" inputmode=\"numeric\" placeholder=\"6669520092\"/>\n    </div>\n    <div class=\"fld\">\n      <label>كلمة مرور اللوحة</label>\n      <input id=\"lPass\" class=\"in\" type=\"password\" autocomplete=\"current-password\" required placeholder=\"••••••••\"/>\n    </div>\n    <button type=\"submit\" class=\"btn pri\" style=\"width:100%;padding:12px\">تسجيل الدخول الآمن</button>\n    <p id=\"lErr\" style=\"color:#f87171;margin-top:10px;margin-bottom:0;font-size:12.5px\"></p>\n  </form>\n</div>\n\n<div id=\"appView\" class=\"app hidden\">\n  <aside id=\"sidebar\" class=\"side\">\n    <div class=\"brand\">\n      <div class=\"brand-ic\">MS</div>\n      <div><b>Money Slayer</b><small id=\"actorRole\">—</small></div>\n    </div>\n    <button class=\"nav-btn on\" data-tab=\"stats\" data-perm=\"stats.view\">📊 الإحصائيات</button>\n    <button class=\"nav-btn\" data-tab=\"users\" data-perm=\"users.view\">👥 المستخدمون</button>\n    <button class=\"nav-btn\" data-tab=\"tasks\" data-perm=\"tasks.view\">🎯 المهام و CPA</button>\n    <button class=\"nav-btn\" data-tab=\"withdrawals\" data-perm=\"withdrawals.view\">💸 السحوبات</button>\n    <button class=\"nav-btn\" data-tab=\"referrals\" data-perm=\"referrals.view\">🤝 الإحالات</button>\n    <button class=\"nav-btn\" data-tab=\"settings\" data-perm=\"settings.view\">⚙️ الإعدادات والصيانة</button>\n    <button class=\"nav-btn\" data-tab=\"notify\" data-perm=\"notify.single\">📢 الإشعارات</button>\n    <button class=\"nav-btn\" data-tab=\"admins\" data-perm=\"*\">👑 الأدمن والصلاحيات</button>\n    <button class=\"nav-btn\" data-tab=\"audit\" data-perm=\"audit.view\">📜 سجل التدقيق</button>\n    <div class=\"side-foot\">\n      <div id=\"actorName\" style=\"font-size:12.5px;color:var(--mu);margin-bottom:8px\"></div>\n      <button id=\"logoutBtn\" class=\"btn rd\" style=\"width:100%\">تسجيل الخروج</button>\n    </div>\n  </aside>\n\n  <main class=\"main\">\n    <div class=\"topbar\">\n      <div class=\"row\">\n        <button id=\"menuBtn\" class=\"menu-toggle\">☰ القائمة</button>\n        <h2 id=\"pageTitle\">الإحصائيات</h2>\n      </div>\n      <button id=\"refreshBtn\" class=\"btn sm\">🔄 تحديث</button>\n    </div>\n    <div id=\"content\"></div>\n  </main>\n</div>\n\n<div id=\"modalVeil\" class=\"veil hidden\">\n  <div id=\"modalBox\" class=\"modal\"></div>\n</div>\n<div id=\"toast\" class=\"toast hidden\"></div>\n\n<script>\nconst $ = s => document.querySelector(s);\nconst $$ = s => [...document.querySelectorAll(s)];\nconst esc = s => String(s ?? '').replace(/[&<>\"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[m]));\nconst money = n => '$' + Number(n || 0).toFixed(2);\nconst dt = ms => ms ? new Date(ms).toLocaleString('ar-EG', {dateStyle:'short',timeStyle:'short'}) : '—';\n\nlet ACTOR = null;\nlet CUR_TAB = 'stats';\n\nfunction toast(msg, err=false){\n  const el = $('#toast');\n  el.textContent = msg;\n  el.className = 'toast' + (err ? ' err' : '');\n  clearTimeout(toast._t);\n  toast._t = setTimeout(() => el.classList.add('hidden'), 3400);\n}\n\nfunction can(perm){\n  if(!ACTOR || !ACTOR.perms) return false;\n  return ACTOR.perms.includes('*') || ACTOR.perms.includes(perm);\n}\n\nasync function api(action, payload={}){\n  const r = await fetch('/admin/api/action', {\n    method:'POST',\n    headers:{'Content-Type':'application/json'},\n    credentials:'same-origin',\n    body:JSON.stringify({action, payload}),\n  });\n  const j = await r.json().catch(()=>({}));\n  if(r.status === 401){\n    ACTOR = null;\n    $('#appView').classList.add('hidden');\n    $('#loginView').classList.remove('hidden');\n    throw new Error(j.message || 'انتهت الجلسة');\n  }\n  if(!r.ok) throw new Error(j.message || j.code || 'حدث خطأ');\n  return j;\n}\n\nfunction openModal(html){\n  $('#modalBox').innerHTML = html;\n  $('#modalVeil').classList.remove('hidden');\n}\nfunction closeModal(){ $('#modalVeil').classList.add('hidden'); }\n$('#modalVeil').addEventListener('click', e => { if(e.target === $('#modalVeil')) closeModal(); });\n\nfunction confirmDanger(title, text, onYes){\n  openModal(`<h3>⚠️ ${esc(title)}</h3><p style=\"color:var(--mu);margin-bottom:16px\">${esc(text)}</p>\n    <div class=\"row\" style=\"justify-content:flex-end\">\n      <button class=\"btn\" onclick=\"closeModal()\">إلغاء</button>\n      <button class=\"btn rd\" id=\"cfYes\">تأكيد التنفيذ</button>\n    </div>`);\n  $('#cfYes').onclick = async () => { closeModal(); await onYes(); };\n}\n\n/* ═══ Login & Boot ═══ */\nasync function boot(){\n  try{\n    const r = await fetch('/admin/api/me', {credentials:'same-origin'});\n    if(r.ok){\n      const j = await r.json();\n      if(j.actor){ enterApp(j.actor); return; }\n    }\n  }catch{}\n  $('#loginView').classList.remove('hidden');\n  $('#appView').classList.add('hidden');\n}\n\nfunction enterApp(actor){\n  ACTOR = actor;\n  $('#loginView').classList.add('hidden');\n  $('#appView').classList.remove('hidden');\n  $('#actorName').textContent = `${actor.name} ${actor.tgId ? `(ID: ${actor.tgId})` : ''}`;\n  const roleMap = {owner:'مالك (Owner)', admin:'أدمن (Admin)', moderator:'مشرف (Moderator)', support:'دعم فني (Support)'};\n  $('#actorRole').textContent = roleMap[actor.role] || actor.role;\n  $$('.nav-btn').forEach(b => {\n    const ok = can(b.dataset.perm) || (b.dataset.tab === 'notify' && can('notify.broadcast'));\n    b.classList.toggle('hidden', !ok);\n  });\n  loadTab('stats');\n}\n\n$('#loginForm').onsubmit = async e => {\n  e.preventDefault();\n  $('#lErr').textContent = '';\n  try{\n    const r = await fetch('/admin/api/login', {\n      method:'POST',\n      headers:{'Content-Type':'application/json'},\n      credentials:'same-origin',\n      body:JSON.stringify({username:$('#lUser').value.trim(), tgId:$('#lTgId').value.trim(), password:$('#lPass').value}),\n    });\n    const j = await r.json().catch(()=>({}));\n    if(!r.ok) throw new Error(j.message || 'فشل تسجيل الدخول');\n    $('#lPass').value = '';\n    enterApp(j.actor);\n  }catch(err){\n    $('#lErr').textContent = err.message;\n  }\n};\n\n$('#logoutBtn').onclick = async () => {\n  await fetch('/admin/api/logout', {method:'POST', credentials:'same-origin'}).catch(()=>{});\n  ACTOR = null;\n  $('#appView').classList.add('hidden');\n  $('#loginView').classList.remove('hidden');\n};\n$('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');\n$('#refreshBtn').onclick = () => loadTab(CUR_TAB);\n$$('.nav-btn').forEach(b => b.onclick = () => {\n  $('#sidebar').classList.remove('open');\n  loadTab(b.dataset.tab);\n});\n\nconst TITLES = {\n  stats:'الإحصائيات الشاملة', users:'إدارة المستخدمين', tasks:'المهام وعروض CPA',\n  withdrawals:'إدارة السحوبات', referrals:'نظام الإحالات', settings:'الإعدادات العامة والصيانة',\n  notify:'الإشعارات والرسائل الجماعية', admins:'الأدمن والصلاحيات (المالك)', audit:'سجل التدقيق الإداري',\n};\n\nasync function loadTab(tab){\n  CUR_TAB = tab;\n  $$('.nav-btn').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));\n  $('#pageTitle').textContent = TITLES[tab] || tab;\n  $('#content').innerHTML = '<div class=\"card\">جارٍ التحميل…</div>';\n  try{\n    if(tab==='stats') await renderStats();\n    else if(tab==='users') await renderUsers();\n    else if(tab==='tasks') await renderTasks();\n    else if(tab==='withdrawals') await renderWithdrawals();\n    else if(tab==='referrals') await renderReferrals();\n    else if(tab==='settings') await renderSettings();\n    else if(tab==='notify') renderNotify();\n    else if(tab==='admins') await renderAdmins();\n    else if(tab==='audit') await renderAudit();\n  }catch(e){\n    $('#content').innerHTML = `<div class=\"card\" style=\"color:#f87171\">${esc(e.message)}</div>`;\n  }\n}\n\n/* ═══ 1. Stats ═══ */\nasync function renderStats(){\n  const {stats:s} = await api('stats.overview');\n  $('#content').innerHTML = `\n    <div class=\"grid g4\" style=\"margin-bottom:14px\">\n      <div class=\"card kpi\"><small>إجمالي المستخدمين</small><b>${s.users}</b><span>جدد اليوم: ${s.newToday} · محظورون: ${s.banned}</span></div>\n      <div class=\"card kpi em\"><small>مجموع الأرصدة</small><b class=\"ltr\">${money(s.totalBalance)}</b><span>إجمالي الأرباح: ${money(s.totalEarned)}</span></div>\n      <div class=\"card kpi bl\"><small>المهام المكتملة</small><b>${s.completedTasks}</b><span>مهام نشطة: ${s.activeTasks}/${s.totalTasks} · إعلانات اليوم: ${s.adsToday}</span></div>\n      <div class=\"card kpi rd\"><small>سحوبات معلّقة</small><b>${s.withdrawals.pendingCount}</b><span>${money(s.withdrawals.pendingAmount)} · مدفوع: ${money(s.withdrawals.paidAmount)}</span></div>\n    </div>\n    <div class=\"grid g3\" style=\"margin-bottom:14px\">\n      <div class=\"card kpi\"><small>⛏️ المعدّنون النشطون</small><b>${s.mining.activeCount}</b><span>أموال التعدين: ${money(s.mining.principalTotal)}</span></div>\n      <div class=\"card kpi em\"><small>💎 أرباح التعدين الصافية</small><b class=\"ltr\">${money(s.mining.netProfit)}</b><span>جارية الآن: +${money(s.mining.pendingProfit)}</span></div>\n      <div class=\"card kpi vi\"><small>🎯 عروض CPA</small><b>${s.cpa.clicks} نقرة</b><span>مقبول: ${s.cpa.approved+s.cpa.done} · نسبة: ${s.cpa.conversionRate}% · مصروف: ${money(s.cpa.paidOut)}</span></div>\n    </div>\n    <div class=\"grid g2\">\n      <div class=\"card\"><h3 style=\"margin-bottom:10px\">🏆 أعلى المستخدمين رصيدًا</h3><div class=\"tbl-wrap\"><table><thead><tr><th>المستخدم</th><th>ID</th><th>الرصيد</th></tr></thead><tbody>\n        ${s.topBalance.map(u=>`<tr><td>${esc(u.name)}</td><td class=\"ltr\">${u.id}</td><td class=\"ltr\" style=\"color:var(--gold);font-weight:800\">${money(u.balance)}</td></tr>`).join('')||'<tr><td colspan=\"3\">لا يوجد</td></tr>'}\n      </tbody></table></div></div>\n      <div class=\"card\"><h3 style=\"margin-bottom:10px\">🤝 أعلى المستخدمين إحالات</h3><div class=\"tbl-wrap\"><table><thead><tr><th>المستخدم</th><th>الإحالات</th><th>أرباح الإحالة</th></tr></thead><tbody>\n        ${s.topReferrals.map(u=>`<tr><td>${esc(u.name)}</td><td><b>${u.count}</b></td><td class=\"ltr\" style=\"color:var(--em)\">${money(u.earned)}</td></tr>`).join('')||'<tr><td colspan=\"3\">لا يوجد</td></tr>'}\n      </tbody></table></div></div>\n    </div>`;\n}\n\n/* ═══ 2. Users ═══ */\nlet uState = {q:'', filter:'all', page:1};\nasync function renderUsers(){\n  const res = await api('users.list', uState);\n  $('#content').innerHTML = `\n    <div class=\"card\" style=\"margin-bottom:14px\">\n      <div class=\"row\">\n        <input id=\"uQ\" class=\"in\" style=\"flex:1;min-width:190px\" placeholder=\"بحث بالاسم أو ID أو اسم المستخدم…\" value=\"${esc(uState.q)}\"/>\n        <select id=\"uF\" class=\"in\" style=\"width:160px\">\n          <option value=\"all\" ${uState.filter==='all'?'selected':''}>الكل</option>\n          <option value=\"active\" ${uState.filter==='active'?'selected':''}>نشطون (24س)</option>\n          <option value=\"rich\" ${uState.filter==='rich'?'selected':''}>رصيد ≥ $5</option>\n          <option value=\"mining\" ${uState.filter==='mining'?'selected':''}>المعدّنون</option>\n          <option value=\"banned\" ${uState.filter==='banned'?'selected':''}>المحظورون</option>\n        </select>\n        <button class=\"btn pri\" id=\"uGo\">بحث</button>\n      </div>\n    </div>\n    <div class=\"card\">\n      <div class=\"tbl-wrap\"><table>\n        <thead><tr><th>المستخدم</th><th>ID</th><th>الرصيد</th><th>النقاط</th><th>الإعلانات</th><th>الإحالات</th><th>الحالة</th><th>إجراء</th></tr></thead>\n        <tbody>\n          ${res.users.map(u=>`<tr>\n            <td><b>${esc(u.name)}</b><br><small style=\"color:var(--mu)\">${u.username?'@'+esc(u.username):''}</small></td>\n            <td class=\"ltr\">${u.id}</td>\n            <td class=\"ltr\" style=\"color:var(--gold);font-weight:800\">${money(u.balance)}</td>\n            <td>${u.points}</td>\n            <td>${u.adsTotal}</td>\n            <td>${u.friends}</td>\n            <td>${u.banned?'<span class=\"pill bad\">محظور</span>':'<span class=\"pill ok\">نشط</span>'}</td>\n            <td><button class=\"btn sm bl\" onclick=\"openUser(${u.id})\">إدارة</button></td>\n          </tr>`).join('')||'<tr><td colspan=\"8\">لا توجد نتائج</td></tr>'}\n        </tbody>\n      </table></div>\n      <div class=\"row\" style=\"justify-content:space-between;margin-top:12px\">\n        <small style=\"color:var(--mu)\">الإجمالي: ${res.total} · صفحة ${res.page} من ${res.pages}</small>\n        <div class=\"row\">\n          ${res.page>1?`<button class=\"btn sm\" onclick=\"uState.page--;renderUsers()\">السابق</button>`:''}\n          ${res.page<res.pages?`<button class=\"btn sm\" onclick=\"uState.page++;renderUsers()\">التالي</button>`:''}\n        </div>\n      </div>\n    </div>`;\n  $('#uGo').onclick = () => { uState.q = $('#uQ').value.trim(); uState.filter = $('#uF').value; uState.page = 1; renderUsers(); };\n}\n\nwindow.openUser = async function(uid){\n  try{\n    const {user:u} = await api('users.get', {id:uid});\n    openModal(`\n      <h3>👤 ملف المستخدم #${u.id} — ${esc(u.name)}</h3>\n      <div class=\"grid g2\" style=\"margin-bottom:14px\">\n        <div class=\"card\">الرصيد: <b class=\"ltr\" style=\"color:var(--gold)\">${money(u.balance)}</b><br>النقاط: <b>${u.points}</b><br>الإعلانات: <b>${u.adsTotal}</b> (اليوم ${u.adsToday})</div>\n        <div class=\"card\">الإحالات: <b>${u.friendsCount}</b><br>المهام: <b>${u.completed}</b><br>الحالة: ${u.banned?'<span class=\"pill bad\">محظور</span>':'<span class=\"pill ok\">نشط</span>'}</div>\n      </div>\n      ${can('users.balance')?`<div class=\"card\" style=\"margin-bottom:12px\">\n        <b>💰 تعديل الرصيد أو النقاط (مع سبب مسجّل)</b>\n        <div class=\"row\" style=\"margin-top:8px\">\n          <select id=\"bKind\" class=\"in\" style=\"width:110px\"><option value=\"balance\">رصيد $</option><option value=\"points\">نقاط</option></select>\n          <input id=\"bAmt\" class=\"in ltr\" style=\"width:110px\" type=\"number\" step=\"0.01\" placeholder=\"+10 / -5\"/>\n          <input id=\"bRes\" class=\"in\" style=\"flex:1\" placeholder=\"السبب (إلزامي)\"/>\n          <button class=\"btn pri sm\" onclick=\"doBal(${u.id})\">تطبيق</button>\n        </div>\n      </div>`:''}\n      ${can('users.edit')?`<div class=\"card\" style=\"margin-bottom:12px\">\n        <b>✏️ تعديل بيانات المستخدم</b>\n        <div class=\"grid g2\" style=\"margin-top:8px\">\n          <input id=\"eFn\" class=\"in\" value=\"${esc(u.first_name)}\" placeholder=\"الاسم الأول\"/>\n          <input id=\"eLn\" class=\"in\" value=\"${esc(u.last_name)}\" placeholder=\"الاسم الأخير\"/>\n        </div>\n        <input id=\"eNote\" class=\"in\" style=\"margin-top:8px\" value=\"${esc(u.adminNote)}\" placeholder=\"ملاحظة إدارية\"/>\n        <button class=\"btn sm bl\" style=\"margin-top:8px\" onclick=\"doEditUser(${u.id})\">حفظ البيانات</button>\n      </div>`:''}\n      <div class=\"row\" style=\"margin-bottom:12px\">\n        ${can('users.ban')?`<button class=\"btn sm ${u.banned?'em':'rd'}\" onclick=\"doBan(${u.id},${!u.banned})\">${u.banned?'🔓 فك الحظر':'🚫 حظر المستخدم'}</button>`:''}\n        ${can('users.reset')?`<button class=\"btn sm rd\" onclick=\"doResetBal(${u.id})\">0️⃣ تصفير الرصيد</button>`:''}\n        ${can('*')?`<button class=\"btn sm rd\" onclick=\"doDeleteUser(${u.id})\">🗑️ حذف الحساب (تأكيد مزدوج)</button>`:''}\n      </div>\n      <div class=\"row\" style=\"justify-content:flex-end\"><button class=\"btn\" onclick=\"closeModal()\">إغلاق</button></div>\n    `);\n  }catch(e){ toast(e.message, true); }\n};\n\nwindow.doBal = async (id) => {\n  try{\n    await api('users.balance', {id, kind:$('#bKind').value, amount:Number($('#bAmt').value), reason:$('#bRes').value.trim()});\n    toast('تم تعديل الرصيد وتسجيله في التدقيق'); openUser(id); renderUsers();\n  }catch(e){ toast(e.message, true); }\n};\nwindow.doEditUser = async (id) => {\n  try{\n    await api('users.edit', {id, first_name:$('#eFn').value, last_name:$('#eLn').value, adminNote:$('#eNote').value});\n    toast('تم تحديث بيانات المستخدم'); openUser(id); renderUsers();\n  }catch(e){ toast(e.message, true); }\n};\nwindow.doBan = (id, banned) => {\n  const reason = banned ? prompt('اكتب سبب الحظر:') : 'فك حظر من لوحة المتصفح';\n  if(banned && !reason) return;\n  confirmDanger(banned?'تأكيد الحظر':'فك الحظر', `هل تريد ${banned?'حظر':'فك حظر'} المستخدم #${id}؟`, async () => {\n    try{ await api('users.ban', {id, banned, reason}); toast('تم تحديث حالة الحظر'); renderUsers(); }\n    catch(e){ toast(e.message, true); }\n  });\n};\nwindow.doResetBal = (id) => {\n  confirmDanger('تصفير الرصيد', `سيتم تصفير رصيد المستخدم #${id} إلى $0.00.`, async () => {\n    try{ await api('users.resetBalance', {id, reason:'تصفير من لوحة المتصفح'}); toast('تم تصفير الرصيد'); renderUsers(); }\n    catch(e){ toast(e.message, true); }\n  });\n};\nwindow.doDeleteUser = (id) => {\n  openModal(`<h3>🗑️ تأكيد مزدوج لحذف الحساب #${id}</h3>\n    <p style=\"color:#fca5a5;margin-bottom:12px\">هذا الإجراء نهائي ولا يمكن التراجع عنه. اكتب معرّف المستخدم <b>${id}</b> للتأكيد:</p>\n    <input id=\"delIdIn\" class=\"in ltr\" placeholder=\"${id}\" style=\"margin-bottom:12px\"/>\n    <div class=\"row\" style=\"justify-content:flex-end\">\n      <button class=\"btn\" onclick=\"closeModal()\">إلغاء</button>\n      <button class=\"btn rd\" id=\"delFinal\">حذف نهائي</button>\n    </div>`);\n  $('#delFinal').onclick = async () => {\n    try{\n      await api('users.delete', {id, confirmId:$('#delIdIn').value.trim(), confirmDouble:true, reason:'حذف من المتصفح بتأكيد مزدوج'});\n      closeModal(); toast('تم حذف الحساب نهائيًا'); renderUsers();\n    }catch(e){ toast(e.message, true); }\n  };\n};\n\n/* ═══ 3. Tasks & CPA ═══ */\nasync function renderTasks(){\n  const {tasks} = await api('tasks.list');\n  window._tasksCache = tasks;\n  $('#content').innerHTML = `\n    ${can('tasks.manage')?`<div class=\"row\" style=\"margin-bottom:14px\">\n      <button class=\"btn pri\" onclick=\"editTaskModal(null,'normal')\">➕ إضافة مهمة عادية</button>\n      <button class=\"btn bl\" onclick=\"editTaskModal(null,'cpa')\">🎯 إضافة عرض CPA</button>\n    </div>`:''}\n    <div class=\"card\"><div class=\"tbl-wrap\"><table>\n      <thead><tr><th>العنوان</th><th>النوع</th><th>المكافأة</th><th>الحد اليومي</th><th>الدول</th><th>الحالة</th><th>إجراءات</th></tr></thead>\n      <tbody>\n        ${tasks.map(t=>`<tr>\n          <td><b>${esc(t.title)}</b>${t.cpaStats?`<br><small style=\"color:var(--bl)\">نقرات: ${t.cpaStats.clicks} · مقبول: ${t.cpaStats.approved+t.cpaStats.done} (${t.cpaStats.conversionRate}%)</small>`:''}</td>\n          <td><span class=\"pill ${t.type==='cpa'?'warn':'bl'}\">${esc(t.type)}</span></td>\n          <td class=\"ltr\" style=\"color:var(--gold);font-weight:800\">${money(t.reward)}</td>\n          <td>${t.dailyLimit||'غير محدود'}</td>\n          <td class=\"ltr\">${esc((t.countries||['ALL']).join(','))}</td>\n          <td>${t.active?'<span class=\"pill ok\">مفعّلة</span>':'<span class=\"pill bad\">متوقفة</span>'}</td>\n          <td><div class=\"row\">\n            <button class=\"btn sm\" onclick=\"toggleTask('${t.id}')\">${t.active?'إيقاف':'تفعيل'}</button>\n            ${can('tasks.manage')?`\n              <button class=\"btn sm\" onclick=\"moveTask('${t.id}','up')\">↑</button>\n              <button class=\"btn sm\" onclick=\"moveTask('${t.id}','down')\">↓</button>\n              <button class=\"btn sm bl\" onclick=\"editTaskModal('${t.id}')\">تعديل</button>\n              <button class=\"btn sm rd\" onclick=\"delTask('${t.id}')\">حذف</button>`:''}\n          </div></td>\n        </tr>`).join('')||'<tr><td colspan=\"7\">لا توجد مهام</td></tr>'}\n      </tbody>\n    </table></div></div>`;\n}\n\nwindow.editTaskModal = (id, forcedType) => {\n  const t = id ? (window._tasksCache||[]).find(x=>x.id===id) : {type:forcedType||'normal', reward:0.5, dailyLimit:0, countries:['ALL'], minutes:forcedType==='cpa'?3:1, active:true};\n  const isCpa = t.type === 'cpa';\n  openModal(`<h3>${id?'تعديل المهمة':(isCpa?'🎯 إضافة عرض CPA':'➕ إضافة مهمة')}</h3>\n    <div class=\"fld\"><label>العنوان</label><input id=\"tTitle\" class=\"in\" value=\"${esc(t.title||'')}\"/></div>\n    <div class=\"fld\"><label>النوع</label><select id=\"tType\" class=\"in\"><option value=\"normal\" ${t.type==='normal'?'selected':''}>عادية</option><option value=\"register\" ${t.type==='register'?'selected':''}>تسجيل</option><option value=\"social\" ${t.type==='social'?'selected':''}>اجتماعية</option><option value=\"cpa\" ${t.type==='cpa'?'selected':''}>CPA</option></select></div>\n    <div class=\"fld\"><label>الرابط (لـ CPA ضع {click_id} مرة واحدة)</label><input id=\"tUrl\" class=\"in ltr\" value=\"${esc(t.url||'')}\" placeholder=\"https://...\"/></div>\n    <div class=\"grid g3\">\n      <div class=\"fld\"><label>المكافأة $</label><input id=\"tRw\" class=\"in ltr\" type=\"number\" step=\"0.01\" value=\"${t.reward||0}\"/></div>\n      <div class=\"fld\"><label>الحد اليومي (0=بلا حد)</label><input id=\"tLim\" class=\"in ltr\" type=\"number\" value=\"${t.dailyLimit||0}\"/></div>\n      <div class=\"fld\"><label>المدة (دقائق)</label><input id=\"tMin\" class=\"in ltr\" type=\"number\" value=\"${t.minutes||1}\"/></div>\n    </div>\n    <div class=\"fld\"><label>الدول المسموحة (ALL للجميع أو رموز مثل MA,SA,EG)</label><input id=\"tCtry\" class=\"in ltr\" value=\"${esc((t.countries||['ALL']).join(','))}\"/></div>\n    <div class=\"fld\"><label>الوصف / خطوات التنفيذ</label><textarea id=\"tDesc\" class=\"in\">${esc(t.description||'')}</textarea></div>\n    <div class=\"row\" style=\"justify-content:flex-end\">\n      <button class=\"btn\" onclick=\"closeModal()\">إلغاء</button>\n      <button class=\"btn pri\" id=\"tSave\">حفظ</button>\n    </div>`);\n  $('#tSave').onclick = async () => {\n    try{\n      const type = $('#tType').value;\n      await api('tasks.save', {\n        id: id || undefined,\n        title:$('#tTitle').value.trim(), type, check:type==='cpa'?'cpa':'',\n        url:$('#tUrl').value.trim(), reward:Number($('#tRw').value), dailyLimit:Number($('#tLim').value),\n        minutes:Number($('#tMin').value), countries:$('#tCtry').value.trim()||'ALL',\n        description:$('#tDesc').value.trim(), active:t.active !== false,\n      });\n      closeModal(); toast('تم حفظ المهمة بنجاح'); renderTasks();\n    }catch(e){ toast(e.message, true); }\n  };\n};\nwindow.toggleTask = async id => { try{ await api('tasks.toggle',{id}); toast('تم التحديث'); renderTasks(); }catch(e){ toast(e.message,true); } };\nwindow.moveTask = async (id, direction) => { try{ await api('tasks.reorder',{id,direction}); renderTasks(); }catch(e){ toast(e.message,true); } };\nwindow.delTask = id => confirmDanger('حذف المهمة', `هل تريد حذف المهمة ${id} نهائيًا؟`, async () => {\n  try{ await api('tasks.delete',{id}); toast('تم الحذف'); renderTasks(); }catch(e){ toast(e.message,true); }\n});\n\n/* ═══ 4. Withdrawals ═══ */\nlet wTab = 'pending';\nasync function renderWithdrawals(){\n  const {withdrawals} = await api('withdrawals.list', {status:wTab});\n  $('#content').innerHTML = `\n    <div class=\"row\" style=\"margin-bottom:14px\">\n      ${[['pending','⏳ المعلقة'],['approved','✅ المقبولة'],['rejected','❌ المرفوضة'],['all','الكل']].map(([k,l])=>`<button class=\"btn ${wTab===k?'pri':''}\" onclick=\"wTab='${k}';renderWithdrawals()\">${l}</button>`).join('')}\n    </div>\n    <div class=\"card\"><div class=\"tbl-wrap\"><table>\n      <thead><tr><th>المستخدم</th><th>المبلغ</th><th>الطريقة والعنوان</th><th>التاريخ</th><th>الحالة</th><th>إجراء</th></tr></thead>\n      <tbody>\n        ${withdrawals.map(w=>`<tr>\n          <td><b>${esc(w.userName||'#'+w.userId)}</b><br><small class=\"ltr\">${w.userId}</small></td>\n          <td class=\"ltr\" style=\"color:var(--gold);font-weight:800\">${money(w.amount)}</td>\n          <td><b>${esc(w.method)}</b><br><small class=\"ltr\">${esc(w.address||'')}</small></td>\n          <td>${dt(w.at)}</td>\n          <td><span class=\"pill ${w.status==='pending'?'warn':w.status==='rejected'?'bad':'ok'}\">${esc(w.status)}</span>${w.note?`<br><small style=\"color:var(--mu)\">${esc(w.note)}</small>`:''}</td>\n          <td>${w.status==='pending'&&can('withdrawals.decide')?`<div class=\"row\">\n            <button class=\"btn sm em\" onclick=\"decideWd('${w.id}','approve')\">قبول</button>\n            <button class=\"btn sm rd\" onclick=\"decideWd('${w.id}','reject')\">رفض + إرجاع</button>\n          </div>`:'—'}</td>\n        </tr>`).join('')||'<tr><td colspan=\"6\">لا توجد طلبات</td></tr>'}\n      </tbody>\n    </table></div></div>`;\n}\nwindow.decideWd = (id, decision) => {\n  const reason = decision === 'reject' ? prompt('اكتب سبب الرفض (سيُعاد الرصيد تلقائيًا):') : (prompt('ملاحظة اختيارية للقبول:') || 'تم الدفع');\n  if(decision === 'reject' && !reason) return;\n  confirmDanger(decision==='approve'?'قبول السحب':'رفض السحب وإرجاع الرصيد', `تأكيد تنفيذ القرار على الطلب ${id}؟`, async () => {\n    try{ await api('withdrawals.decide', {id, decision, reason}); toast('تمت معالجة السحب بنجاح'); renderWithdrawals(); }\n    catch(e){ toast(e.message, true); }\n  });\n};\n\n/* ═══ 5. Referrals ═══ */\nasync function renderReferrals(){\n  const r = await api('referrals.overview');\n  $('#content').innerHTML = `\n    <div class=\"grid g3\" style=\"margin-bottom:14px\">\n      <div class=\"card kpi\"><small>إجمالي المُحالين</small><b>${r.totalInvited}</b></div>\n      <div class=\"card kpi em\"><small>مكافأة الإحالة الثابتة</small><b class=\"ltr\">${money(r.referralReward)}</b></div>\n      <div class=\"card kpi bl\"><small>نسبة عمولة الإحالة</small><b class=\"ltr\">${r.referralCommissionPct}%</b></div>\n    </div>\n    ${can('referrals.manage')?`<div class=\"card\" style=\"margin-bottom:14px\">\n      <div class=\"row\">\n        <input id=\"rRw\" class=\"in ltr\" style=\"width:150px\" type=\"number\" step=\"0.01\" value=\"${r.referralReward}\" placeholder=\"المكافأة $\"/>\n        <input id=\"rPct\" class=\"in ltr\" style=\"width:150px\" type=\"number\" step=\"0.1\" value=\"${r.referralCommissionPct}\" placeholder=\"النسبة %\"/>\n        <button class=\"btn pri\" id=\"rSave\">حفظ إعدادات الإحالة</button>\n      </div>\n    </div>`:''}\n    <div class=\"card\"><h3 style=\"margin-bottom:10px\">🏆 أعلى المحيلين</h3><div class=\"tbl-wrap\"><table>\n      <thead><tr><th>المستخدم</th><th>ID</th><th>عدد الإحالات</th><th>أرباح الإحالة</th></tr></thead>\n      <tbody>${r.top.map(x=>`<tr><td>${esc(x.name)}</td><td class=\"ltr\">${x.id}</td><td><b>${x.count}</b></td><td class=\"ltr\" style=\"color:var(--em)\">${money(x.earned)}</td></tr>`).join('')||'<tr><td colspan=\"4\">لا يوجد</td></tr>'}</tbody>\n    </table></div></div>`;\n  if($('#rSave')) $('#rSave').onclick = async () => {\n    try{ await api('referrals.updateSettings', {referralReward:Number($('#rRw').value), referralCommissionPct:Number($('#rPct').value)}); toast('تم حفظ إعدادات الإحالة'); renderReferrals(); }\n    catch(e){ toast(e.message, true); }\n  };\n}\n\n/* ═══ 6. Settings & Maintenance ═══ */\nasync function renderSettings(){\n  const {settings:s} = await api('settings.get');\n  $('#content').innerHTML = `<div class=\"card\">\n    <div class=\"grid g3\">\n      <div class=\"fld\"><label>الحد الأدنى للسحب $</label><input id=\"sMinW\" class=\"in ltr\" type=\"number\" step=\"0.01\" value=\"${s.minWithdraw}\"/></div>\n      <div class=\"fld\"><label>شرط الإعلانات للسحب</label><input id=\"sAdsReq\" class=\"in ltr\" type=\"number\" value=\"${s.withdrawAdsRequired}\"/></div>\n      <div class=\"fld\"><label>عتبة تطبيق شرط الإعلانات $</label><input id=\"sAdsThr\" class=\"in ltr\" type=\"number\" value=\"${s.withdrawAdsThreshold}\"/></div>\n      <div class=\"fld\"><label>هدية الترحيب $</label><input id=\"sWel\" class=\"in ltr\" type=\"number\" step=\"0.01\" value=\"${s.welcomeBonus}\"/></div>\n      <div class=\"fld\"><label>مكافأة الإعلان $</label><input id=\"sAdR\" class=\"in ltr\" type=\"number\" step=\"0.001\" value=\"${s.adsReward}\"/></div>\n      <div class=\"fld\"><label>الحد اليومي للإعلانات</label><input id=\"sAdL\" class=\"in ltr\" type=\"number\" value=\"${s.adsDailyLimit}\"/></div>\n      <div class=\"fld\"><label>هدف المهام اليومي</label><input id=\"sGoal\" class=\"in ltr\" type=\"number\" value=\"${s.dailyGoal}\"/></div>\n      <div class=\"fld\"><label>مكافأة الصندوق اليومي $</label><input id=\"sCh\" class=\"in ltr\" type=\"number\" step=\"0.01\" value=\"${s.chestReward}\"/></div>\n    </div>\n    <div class=\"grid g2\" style=\"margin:12px 0\">\n      <label class=\"tog\"><span>تفعيل تسجيل المستخدمين الجدد</span><input type=\"checkbox\" id=\"sReg\" ${s.registrationEnabled?'checked':''}/></label>\n      <label class=\"tog\"><span>تفعيل طلبات السحب</span><input type=\"checkbox\" id=\"sWd\" ${s.withdrawEnabled?'checked':''}/></label>\n      <label class=\"tog\"><span>تفعيل المهام</span><input type=\"checkbox\" id=\"sTsk\" ${s.tasksEnabled?'checked':''}/></label>\n      <label class=\"tog\"><span>🛠️ تفعيل وضع الصيانة</span><input type=\"checkbox\" id=\"sMnt\" ${s.maintenanceEnabled?'checked':''}/></label>\n    </div>\n    <div class=\"fld\"><label>رسالة وضع الصيانة التي تظهر للمستخدمين</label><textarea id=\"sMntMsg\" class=\"in\">${esc(s.maintenanceMessage)}</textarea></div>\n    ${can('settings.manage')?`<button class=\"btn pri\" id=\"sSave\">حفظ جميع الإعدادات</button>`:''}\n  </div>`;\n  if($('#sSave')) $('#sSave').onclick = async () => {\n    try{\n      await api('settings.save', {\n        minWithdraw:Number($('#sMinW').value), withdrawAdsRequired:Number($('#sAdsReq').value),\n        withdrawAdsThreshold:Number($('#sAdsThr').value), welcomeBonus:Number($('#sWel').value),\n        adsReward:Number($('#sAdR').value), adsDailyLimit:Number($('#sAdL').value),\n        dailyGoal:Number($('#sGoal').value), chestReward:Number($('#sCh').value),\n        registrationEnabled:$('#sReg').checked, withdrawEnabled:$('#sWd').checked,\n        tasksEnabled:$('#sTsk').checked, maintenanceEnabled:$('#sMnt').checked,\n        maintenanceMessage:$('#sMntMsg').value.trim(),\n      });\n      toast('تم حفظ الإعدادات وتطبيقها فورًا');\n    }catch(e){ toast(e.message, true); }\n  };\n}\n\n/* ═══ 7. Notifications ═══ */\nfunction renderNotify(){\n  $('#content').innerHTML = `<div class=\"card\">\n    <div class=\"grid g2\">\n      <div class=\"fld\"><label>المستهدفون</label><select id=\"nTgt\" class=\"in\"><option value=\"all\">جميع المستخدمين</option><option value=\"single\">مستخدم واحد (ID)</option><option value=\"segment\">فئة محددة</option></select></div>\n      <div class=\"fld\" id=\"nExtraWrap\" style=\"display:none\"><label id=\"nExtraLbl\">التفاصيل</label><input id=\"nUid\" class=\"in ltr\" placeholder=\"معرّف المستخدم\"/><select id=\"nSeg\" class=\"in hidden\"><option value=\"active_24h\">النشطون خلال 24 ساعة</option><option value=\"rich_5\">رصيدهم 5$ فأكثر</option><option value=\"miners\">المعدّنون النشطون</option><option value=\"new_today\">جدد اليوم</option></select></div>\n    </div>\n    <div class=\"fld\"><label>نص الإشعار</label><textarea id=\"nTxt\" class=\"in\" placeholder=\"اكتب رسالتك هنا…\"></textarea></div>\n    <button class=\"btn pri\" id=\"nPrev\">👁️ معاينة قبل الإرسال</button>\n  </div>`;\n  $('#nTgt').onchange = () => {\n    const v = $('#nTgt').value;\n    $('#nExtraWrap').style.display = v==='all' ? 'none' : 'flex';\n    $('#nUid').classList.toggle('hidden', v!=='single');\n    $('#nSeg').classList.toggle('hidden', v!=='segment');\n  };\n  $('#nPrev').onclick = async () => {\n    try{\n      const payload = {target:$('#nTgt').value, userId:Number($('#nUid').value||0), segment:$('#nSeg').value, text:$('#nTxt').value.trim()};\n      const {preview:p} = await api('notify.preview', payload);\n      openModal(`<h3>👁️ معاينة الإشعار قبل الإرسال</h3>\n        <p style=\"margin-bottom:8px\">الفئة: <b>${esc(p.label)}</b> · عدد المستلمين: <b style=\"color:var(--gold)\">${p.count}</b></p>\n        <div class=\"card\" style=\"white-space:pre-wrap;margin-bottom:14px\">${esc(p.text)}</div>\n        <div class=\"row\" style=\"justify-content:flex-end\">\n          <button class=\"btn\" onclick=\"closeModal()\">إلغاء</button>\n          <button class=\"btn pri\" id=\"nSendGo\">🚀 تأكيد الإرسال الآن</button>\n        </div>`);\n      $('#nSendGo').onclick = async () => {\n        try{\n          const r = await api('notify.send', payload);\n          closeModal(); toast(`تم الإرسال إلى ${r.sent} من ${r.total}`);\n        }catch(e){ toast(e.message, true); }\n      };\n    }catch(e){ toast(e.message, true); }\n  };\n}\n\n/* ═══ 8. Admins (Owner Only) ═══ */\nasync function renderAdmins(){\n  const {admins} = await api('admins.list');\n  $('#content').innerHTML = `\n    <div class=\"card\" style=\"margin-bottom:14px\">\n      <h3 style=\"margin-bottom:10px\">➕ إضافة أدمن أو تعديل دوره</h3>\n      <div class=\"row\">\n        <input id=\"aTg\" class=\"in ltr\" style=\"width:160px\" placeholder=\"Telegram ID\"/>\n        <input id=\"aName\" class=\"in\" style=\"width:160px\" placeholder=\"الاسم\"/>\n        <select id=\"aRole\" class=\"in\" style=\"width:150px\"><option value=\"owner\">مالك (Owner)</option><option value=\"admin\">أدمن (Admin)</option><option value=\"moderator\">مشرف (Moderator)</option><option value=\"support\">دعم (Support)</option></select>\n        <input id=\"aPass\" class=\"in\" style=\"width:170px\" type=\"password\" placeholder=\"كلمة سر ويب (اختياري)\"/>\n        <button class=\"btn pri\" id=\"aAdd\">حفظ</button>\n      </div>\n    </div>\n    <div class=\"card\"><div class=\"tbl-wrap\"><table>\n      <thead><tr><th>الاسم</th><th>Telegram ID</th><th>الدور</th><th>أُضيف بواسطة</th><th>إجراء</th></tr></thead>\n      <tbody>${admins.map(a=>`<tr>\n        <td><b>${esc(a.name)}</b></td><td class=\"ltr\">${esc(a.tgId)}</td>\n        <td><span class=\"pill ${a.role==='owner'?'warn':'bl'}\">${esc(a.roleLabel)}</span></td>\n        <td>${esc(a.addedBy||'env')}</td>\n        <td>${a.isEnvOwner?'<span class=\"pill ok\">مالك أساسي</span>':`<button class=\"btn sm rd\" onclick=\"rmAdmin('${a.tgId}')\">إزالة</button>`}</td>\n      </tr>`).join('')}</tbody>\n    </table></div></div>`;\n  $('#aAdd').onclick = async () => {\n    try{\n      await api('admins.add', {tgId:$('#aTg').value.trim(), name:$('#aName').value.trim(), role:$('#aRole').value, webPassword:$('#aPass').value});\n      toast('تم حفظ الأدمن بنجاح'); renderAdmins();\n    }catch(e){ toast(e.message, true); }\n  };\n}\nwindow.rmAdmin = tgId => confirmDanger('إزالة أدمن', `إزالة صلاحية الأدمن عن ${tgId}؟`, async () => {\n  try{ await api('admins.remove', {tgId}); toast('تمت الإزالة'); renderAdmins(); }catch(e){ toast(e.message, true); }\n});\n\n/* ═══ 9. Audit Log ═══ */\nasync function renderAudit(){\n  const {logs} = await api('audit.list', {limit:60});\n  $('#content').innerHTML = `<div class=\"card\"><div class=\"tbl-wrap\"><table>\n    <thead><tr><th>الوقت</th><th>القناة</th><th>المنفّذ</th><th>الإجراء</th><th>الهدف</th><th>قبل → بعد</th><th>السبب</th></tr></thead>\n    <tbody>${logs.map(l=>`<tr>\n      <td style=\"white-space:nowrap\">${dt(l.at)}</td>\n      <td><span class=\"pill ${l.channel==='bot'?'bl':'warn'}\">${l.channel==='bot'?'بوت':'متصفح'}</span></td>\n      <td><b>${esc(l.actorName)}</b><br><small style=\"color:var(--mu)\">${esc(l.actorRole)}</small></td>\n      <td class=\"ltr\">${esc(l.action)}</td>\n      <td class=\"ltr\">${esc(l.targetId||'—')}</td>\n      <td style=\"max-width:240px;font-size:11.5px;color:var(--mu)\">${esc(JSON.stringify(l.before||{}))} → ${esc(JSON.stringify(l.after||{}))}</td>\n      <td>${esc(l.reason||'—')}</td>\n    </tr>`).join('')||'<tr><td colspan=\"7\">لا توجد سجلات بعد</td></tr>'}</tbody>\n  </table></div></div>`;\n}\n\nboot();\n</script>\n</body>\n</html>\n";
+
 
 /* ───────────── الإعدادات ───────────── */
 const PORT = Number(process.env.PORT) || 3001;
@@ -131,6 +1907,15 @@ const ADS_REWARD = envNum('ADS_REWARD', 0.02, 0, 100);
 const ADS_DAILY_LIMIT = Math.round(envNum('ADS_DAILY_LIMIT', 50, 1, 10000));
 const ADS_DURATION = Math.round(envNum('ADS_DURATION', 15, 3, 180));
 const ADS_COOLDOWN = Math.round(envNum('ADS_COOLDOWN', 10, 0, 86400));
+// شروط السحب الموثّقة (الحد الأدنى + عدد المشاهدات الإعلانية طوال عمر الحساب)
+const WITHDRAW_MIN_DEFAULT = envNum('MIN_WITHDRAW', 50, 0.01, 100000);
+const WITHDRAW_ADS_THRESHOLD_DEFAULT = envNum('WITHDRAW_ADS_THRESHOLD', 50, 0, 100000);
+const WITHDRAW_ADS_REQUIRED_DEFAULT = Math.round(envNum('WITHDRAW_ADS_REQUIRED', 3000, 0, 1000000));
+// أسرار التحقق من إشعارات شبكات CPA (Postback) — تُضبط في متغيرات بيئة Railway فقط
+const CPA_POSTBACK_SECRET = (process.env.CPA_POSTBACK_SECRET || '').trim();
+const CPA_HMAC_SECRET = (process.env.CPA_HMAC_SECRET || '').trim();
+const CPA_HMAC_ALGO = (process.env.CPA_HMAC_ALGO || 'sha256').trim().toLowerCase();
+const CPA_ALLOWED_IPS = String(process.env.CPA_ALLOWED_IPS || '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
 // روابط رسالة الترحيب (/start) — يمكن تغييرها من متغيرات البيئة دون تعديل الكود
 const FRONTEND_URL = 'https://comfy-begonia-50dc4a.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
 const WEBAPP_URL = FRONTEND_URL;
@@ -148,7 +1933,10 @@ if (!process.env.ADMIN_SECRET && !BOT_TOKEN) console.warn('⚠️  ADMIN_SECRET 
 /* ───────────── الإعدادات الافتراضية (نفس src/data.js) ───────────── */
 const DEFAULT_CONFIG = {
   appName: 'Money Slayer',
-  minWithdraw: 5,
+  minWithdraw: WITHDRAW_MIN_DEFAULT,
+  withdrawAdsThreshold: WITHDRAW_ADS_THRESHOLD_DEFAULT,
+  withdrawAdsRequired: WITHDRAW_ADS_REQUIRED_DEFAULT,
+  cpa: { enabled: true, networkName: '', postbackNote: '' },
   welcomeBonus: 0.5,
   referralReward: 1,
   checkinRewards: [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.5],
@@ -202,7 +1990,7 @@ const fail = (code, status = 400, extra = {}) => { throw new AppError(code, stat
    المجموعات: users (_id = معرّف تيليجرام) · tasks · promos (_id = الكود) · settings · meta
    كل تعديل على الرصيد يتم بتحديث ذرّي واحد (pipeline update) مع شرط في الفلتر،
    فلا يمكن لطلبين متزامنين خصم نفس الرصيد مرتين أو استلام نفس المكافأة مرتين. */
-let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC, aiCacheC, aiPushC, squadsC;
+let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC, aiCacheC, aiPushC, squadsC, cpaClicksC, adminUsersC, adminAuditC;
 
 async function seedTasks() {
   const first = await metaC.updateOne({ _id: 'seeded' }, { $setOnInsert: { at: Date.now() } }, { upsert: true });
@@ -223,6 +2011,9 @@ async function connect() {
   aiCacheC = db.collection('ai_semantic_cache'); // كاش دلالي دائم في MongoDB (#12)
   aiPushC = db.collection('ai_push_ab'); // اختبار A/B للإشعارات (#13)
   squadsC = db.collection('ai_squads'); // مهام الفرق المصغرة (#6)
+  cpaClicksC = db.collection('cpa_clicks'); // جلسات نقرات وتحويلات عروض CPA
+  adminUsersC = db.collection('admin_users'); // أدوار وصلاحيات الأدمن الموحدة (بوت + متصفح)
+  adminAuditC = db.collection('admin_audit'); // سجل التدقيق الإداري الكامل
   await Promise.all([
     users.createIndex({ invitedBy: 1 }), users.createIndex({ totalEarned: -1 }), users.createIndex({ joinedAt: -1 }),
     users.createIndex({ 'withdrawals.id': 1 }), promos.createIndex({ createdAt: -1 }), users.createIndex({ lastSeen: -1 }), users.createIndex({ crashSeen: -1 }), users.createIndex({ balance: -1, joinedAt: 1 }),
@@ -233,8 +2024,13 @@ async function connect() {
     adImps.createIndex({ uid: 1, at: -1 }),
     supportC.createIndex({ lastAt: -1 }), aiChatsC.createIndex({ lastAt: -1 }), supportC.createIndex({ unreadAdmin: 1 }),
     aiCacheC.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }), aiPushC.createIndex({ variant: 1 }), squadsC.createIndex({ day: 1 }),
+    cpaClicksC.createIndex({ uid: 1, taskId: 1 }, { unique: true }),
+    cpaClicksC.createIndex({ txId: 1 }, { unique: true, sparse: true }),
+    cpaClicksC.createIndex({ taskId: 1, status: 1 }),
+    cpaClicksC.createIndex({ createdAt: -1 }),
   ]);
   await seedTasks();
+  await adminCore.ensureIndexes();
   await ensureWebhook().catch((e) => console.error('setWebhook:', e.message));
   return client;
 }
@@ -402,7 +2198,7 @@ async function profileOf(u) {
   const claimedToday = u.lastCheckin && now - u.lastCheckin < DAY;
   const friends = await users.countDocuments({ invitedBy: u.id });
   return {
-    balance: r2(u.balance), totalEarned: r2(u.totalEarned), completedTasks: u.completed, friends, referralEarnings: r2(u.referralEarnings),
+    balance: r2(u.balance), adsTotal: adsTotalOf(u), totalEarned: r2(u.totalEarned), completedTasks: u.completed, friends, referralEarnings: r2(u.referralEarnings),
     referralCode: `ref_${u.id}`, streak: curStreak(u), nextCheckinAt: claimedToday ? u.lastCheckin + DAY : 0, joinedAt: u.joinedAt,
     daily: dailyOf(u, c),
     milestonesClaimed: u.milestones || [], history: (u.history || []).slice(0, 60), withdrawals: (u.withdrawals || []).slice(0, 20),
@@ -418,9 +2214,46 @@ async function profileOf(u) {
     trustTier: computeUserTrustScore(u).tier,
   };
 }
+const isCpaTask = (t) => !!(t && (t.type === 'cpa' || t.check === 'cpa'));
+
+function isValidCpaTemplate(value) {
+  if (typeof value !== 'string' || !/^https:\/\/[^\s\\]+$/i.test(value)) return false;
+  try {
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password || !parsed.hostname) return false;
+    const ids = [...parsed.searchParams.values()].filter((v) => v === '{click_id}');
+    return ids.length === 1 && value.split('{click_id}').length === 2;
+  } catch {
+    return false;
+  }
+}
+
+function buildCpaTrackingUrl(template, clickId) {
+  return String(template || '').replace('{click_id}', encodeURIComponent(String(clickId || '')));
+}
+
 const publicTask = (t, u) => {
   const { verifyChat, verifyMembership, verifySeconds, _id, ord, ...pub } = t; // eslint-disable-line no-unused-vars
   const st = (u.taskState || {})[t.id] || {};
+  if (isCpaTask(t)) {
+    const status = st.status || 'available';
+    const cpaStatus = status === 'done'
+      ? 'done'
+      : status === 'available'
+        ? ''
+        : (['pending', 'approved', 'rejected'].includes(st.cpaStatus) ? st.cpaStatus : 'pending');
+    return {
+      ...pub,
+      type: 'cpa',
+      check: 'cpa',
+      minutes: Math.max(1, Math.round(Number(t.minutes) || 3)),
+      url: '', // لا يُكشف قالب التتبّع في قائمة المهام — يُسلَّم الرابط النهائي فقط عند البدء
+      status,
+      cpaStatus,
+      verifyAt: 0,
+      opened: false,
+    };
+  }
   return { ...pub, url: taskUrl(t, u), status: st.status || 'available', verifyAt: st.verifyAt || 0, opened: !!st.openedAt };
 };
 /** رابط المهمة: يستبدل {uid} بمعرّف المستخدم إن وُجد في الرابط */
@@ -540,6 +2373,15 @@ async function auth(req, res, next) {
     const id = Number(tg.user.id);
     if (!Number.isSafeInteger(id) || id <= 0) fail('bad_session', 401);
 
+    const cfgNow = await CFG();
+    const isAdminActor = await adminCore.resolveAdminByTgId(id);
+    if (cfgNow.maintenanceEnabled && !isAdminActor) {
+      fail('maintenance', 503, { message: cfgNow.maintenanceMessage || 'التطبيق في وضع الصيانة حاليًا، نعود قريبًا.' });
+    }
+    if (cfgNow.registrationEnabled === false && !isAdminActor) {
+      const existing = await getUser(id);
+      if (!existing) fail('registration_disabled', 403, { message: 'التسجيل الجديد متوقف مؤقتًا من الإدارة.' });
+    }
     const { u } = await registerUser(tg.user, req.query.start_param || tg.start_param);
     if (u.banned) fail('banned', 403);
     const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim().replace(/^::ffff:/, '').slice(0, 64);
@@ -1011,6 +2853,7 @@ async function handleUpdate(up) {
     const cbData = String(cb.data || '');
     const cbChatId = cb.message?.chat?.id || cb.from?.id;
     const cbUid = Number(cb.from?.id || 0);
+    if (cbData.startsWith('adm:')) return adminBot.handleCallback(cb);
     if (cbData === 'bot_check_sub' && cbChatId) {
       const sub = await checkForceSub(cbUid, { force: cbData === 'bot_check_sub' });
       if (!sub.ok) {
@@ -1057,6 +2900,11 @@ async function handleUpdate(up) {
   }
   if (m.chat.type !== 'private') return;
   const txt = String(m.text || m.caption || '').trim();
+  if (await adminBot.handleMessage(m)) return;
+  const botCfg = await CFG().catch(() => DEFAULT_CONFIG);
+  if (botCfg.maintenanceEnabled && !(await adminCore.resolveAdminByTgId(m.from.id))) {
+    return tgCall('sendMessage', { chat_id: m.chat.id, text: `🛠️ ${botCfg.maintenanceMessage || 'التطبيق في وضع الصيانة حاليًا، نعود قريبًا.'}` }).catch(() => {});
+  }
   const t = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(txt);
   if (t) {
     // 1. تسجيل الحساب وحفظ المُحيل (pendingRef) فوراً قبل فحص الاشتراك حتى لا تضيع الإحالة
@@ -1141,19 +2989,192 @@ U.get('/user/profile', wrap(async (req) => {
 }));
 
 // GET /api/tasks
+/* ═══════════════ Postback شبكات CPA الموثّق ═══════════════
+   يستقبل تأكيدات التحويل من شبكات CPA التحفيزية (CPAGrip / OGAds / AdGem / Lootably / Torox / AyeT / Custom)
+   على المسار: GET أو POST /postback/cpa أو /postback/cpa/:network
+   • يتحقق من CPA_POSTBACK_SECRET (ومسموحيات IP / HMAC إن ضُبطت في Railway)
+   • يتحقق من click_id ومعرّف التحويل tx_id ويمنع تكرار الصرف نهائيًا
+   • لا يمنح المكافأة عند الفتح أو المؤقت — يعتمد فقط تأكيد الشبكة ثم يستلمها المستخدم ذريًا عبر /api/tasks/claim */
+const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function getClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (fwd || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+}
+
+function parseCpaPostbackStatus(raw) {
+  const s = String(raw ?? '1').trim().toLowerCase();
+  if (['0', '-1', '2', 'rejected', 'reject', 'reversed', 'reverse', 'chargeback', 'cancelled', 'canceled', 'declined', 'failed', 'fraud', 'revoke', 'revoked'].includes(s)) {
+    return 'rejected';
+  }
+  if (['1', 'approved', 'approve', 'completed', 'complete', 'confirmed', 'confirm', 'paid', 'credit', 'credited', 'lead', 'conversion', 'success', 'ok', 'true'].includes(s)) {
+    return 'approved';
+  }
+  return '';
+}
+
+async function handleCpaPostback(req, res) {
+  if (!CPA_POSTBACK_SECRET) fail('cpa_not_configured', 503, { message: 'CPA_POSTBACK_SECRET is not set on server' });
+  if (CPA_ALLOWED_IPS.length) {
+    const ip = getClientIp(req);
+    if (!CPA_ALLOWED_IPS.includes(ip)) fail('forbidden_ip', 403);
+  }
+  const q = { ...(req.query || {}), ...(req.body && typeof req.body === 'object' ? req.body : {}) };
+  const secret = String(q.secret || q.key || q.token || q.password || req.headers['x-cpa-secret'] || '').trim();
+  if (!secret || !safeEq(secret, CPA_POSTBACK_SECRET)) fail('unauthorized', 403);
+
+  const clickId = String(q.click_id || q.subid || q.sub_id || q.s1 || q.aff_sub || q.tracking_id || q.cid || '').trim().slice(0, 128);
+  if (!clickId || !/^[A-Za-z0-9_-]{8,128}$/.test(clickId)) fail('bad_click_id', 400);
+
+  const txId = String(q.tx_id || q.transaction_id || q.trans_id || q.conversion_id || q.lead_id || q.event_id || q.id || '').trim().slice(0, 128);
+  const netStatus = parseCpaPostbackStatus(q.status ?? q.event ?? q.state ?? '1');
+  if (!netStatus) fail('bad_status', 400);
+
+  if (CPA_HMAC_SECRET) {
+    const sig = String(q.signature || q.sig || q.hash || req.headers['x-cpa-signature'] || '').trim();
+    const expectedSig = crypto.createHmac(CPA_HMAC_ALGO, CPA_HMAC_SECRET).update(`${clickId}:${txId}`).digest('hex');
+    if (!sig || !safeEq(sig.toLowerCase(), expectedSig.toLowerCase())) fail('bad_signature', 403);
+  }
+
+  const click = await cpaClicksC.findOne({ _id: clickId });
+  if (!click) fail('click_not_found', 404);
+
+  const offerIdIn = String(q.offer_id || q.offer || q.campaign_id || '').trim().slice(0, 128);
+  if (click.offerId && offerIdIn && click.offerId !== offerIdIn) fail('offer_mismatch', 409);
+
+  const effectiveTxId = txId || `${clickId}:${netStatus}`;
+  if (txId) {
+    const dup = await cpaClicksC.findOne({ txId, _id: { $ne: clickId } }, { projection: { _id: 1 } });
+    if (dup) fail('duplicate_tx', 409);
+  }
+
+  // Idempotent: if already done or already approved with same txId, acknowledge without duplicating
+  if (click.status === 'done') {
+    return { ok: true, status: 'done', duplicate: true };
+  }
+  if (click.status === netStatus && (!txId || click.txId === txId)) {
+    return { ok: true, status: netStatus, duplicate: true };
+  }
+
+  const now = Date.now();
+  const payout = Number.isFinite(Number(q.payout ?? q.amount ?? q.commission ?? q.revenue))
+    ? r2(Math.max(0, Number(q.payout ?? q.amount ?? q.commission ?? q.revenue)))
+    : 0;
+  const network = String(req.params?.network || q.network || click.network || '').trim().slice(0, 60);
+
+  const clickPatch = {
+    status: netStatus,
+    txId: effectiveTxId,
+    payout,
+    network,
+    updatedAt: now,
+    ...(netStatus === 'approved' ? { approvedAt: now } : { rejectedAt: now }),
+    postbackIp: getClientIp(req),
+  };
+
+  try {
+    await cpaClicksC.updateOne({ _id: clickId, status: { $ne: 'done' } }, { $set: clickPatch });
+  } catch (e) {
+    if (e.code === 11000) fail('duplicate_tx', 409);
+    throw e;
+  }
+
+  const p = `taskState.${click.taskId}`;
+  await users.updateOne(
+    { _id: click.uid, [`${p}.status`]: { $ne: 'done' } },
+    { $set: { [`${p}.status`]: 'started', [`${p}.cpaStatus`]: netStatus, [`${p}.clickId`]: clickId, [`${p}.updatedAt`]: now } },
+  );
+
+  logUserActivity(click.uid, {
+    type: 'cpa_postback',
+    title: netStatus === 'approved' ? 'تأكيد تحويل عرض CPA' : 'رفض تحويل عرض CPA',
+    detail: `العرض ${click.taskId} · ${network || 'CPA'}${txId ? ` · #${txId.slice(0, 16)}` : ''}`,
+    amount: netStatus === 'approved' ? click.reward : 0,
+    at: now,
+  }).catch(() => {});
+
+  if (netStatus === 'approved' && BOT_TOKEN) {
+    const taskDoc = await tasksC.findOne({ _id: click.taskId }, { projection: { title: 1, reward: 1 } }).catch(() => null);
+    const title = taskDoc?.title || 'عرض CPA';
+    const rw = r2(Number(taskDoc?.reward ?? click.reward) || 0);
+    tgCall('sendMessage', {
+      chat_id: click.uid,
+      text: `✅ <b>تم تأكيد عرض CPA الخاص بك!</b>\n\n🎯 العرض: <b>${escHtml(title)}</b>\n💰 المكافأة الجاهزة للاستلام: <b>$${rw.toFixed(2)}</b>\n\nافتح التطبيق ← قسم <b>عروض CPA</b> واضغط «استلام المكافأة».`,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '🚀 فتح التطبيق واستلام المكافأة', web_app: { url: FRONTEND_URL } }]] },
+    }).catch(() => {});
+  }
+
+  return { ok: true, clickId, taskId: click.taskId, status: netStatus };
+}
+
+app.all('/postback/cpa', limiter('cpapb', 300, 60000), wrap(handleCpaPostback));
+app.all('/postback/cpa/:network', limiter('cpapb', 300, 60000), wrap(handleCpaPostback));
+
 U.get('/tasks', wrap(async (req) => {
+  const cfg = await CFG();
+  if (cfg.tasksEnabled === false) return { tasks: [], disabled: true };
+  const userCountry = String(req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || '').trim().toUpperCase();
   const list = await tasksC.find({ active: { $ne: false } }).sort({ ord: 1 }).toArray();
-  return { tasks: list.map((t) => publicTask(t, req.u)) };
+  const filtered = list.filter((t) => {
+    const cs = Array.isArray(t.countries) && t.countries.length ? t.countries : ['ALL'];
+    return cs.includes('ALL') || !userCountry || cs.includes(userCountry);
+  });
+  return { tasks: filtered.map((t) => publicTask(t, req.u)) };
 }));
 
 // POST /api/tasks/start {id}
 U.post('/tasks/start', wrap(async (req) => {
+  const cfg = await CFG();
+  if (cfg.tasksEnabled === false) fail('tasks_disabled', 403, { message: 'المهام متوقفة مؤقتًا من الإدارة' });
   const u = req.u, id = String(req.body?.id || '');
   if (!ID_RE.test(id)) fail('not_found', 404);
   const t = await tasksC.findOne({ _id: id, active: { $ne: false } });
   if (!t) fail('not_found', 404);
   const cur = (u.taskState || {})[id];
   if (cur?.status === 'done') fail('task_done', 409);
+
+  if (isCpaTask(t)) {
+    if (!isValidCpaTemplate(t.url)) fail('bad_value', 400);
+    const now = Date.now();
+    // إعادة استخدام جلسة النقرة القائمة لنفس المستخدم والعرض عند العودة
+    let click = await cpaClicksC.findOne({ uid: u.id, taskId: id });
+    if (click?.status === 'done') fail('task_done', 409);
+    if (!click || click.status === 'rejected') {
+      const clickId = `cpa_${crypto.randomBytes(12).toString('hex')}`;
+      if (click && click.status === 'rejected') {
+        await cpaClicksC.deleteOne({ _id: click._id, status: 'rejected' });
+      }
+      const doc = {
+        _id: clickId,
+        uid: u.id,
+        taskId: id,
+        offerId: String(t.offerId || '').trim(),
+        network: String(t.network || '').trim(),
+        reward: r2(Number(t.reward) || 0),
+        status: 'pending',
+        createdAt: now,
+        updatedAt: now,
+      };
+      try {
+        await cpaClicksC.insertOne(doc);
+        click = doc;
+      } catch (e) {
+        if (e.code === 11000) click = await cpaClicksC.findOne({ uid: u.id, taskId: id });
+        else throw e;
+      }
+    }
+    if (!click) fail('not_found', 404);
+    const cpaStatus = ['pending', 'approved', 'rejected'].includes(click.status) ? click.status : 'pending';
+    const st = { status: 'started', cpaStatus, clickId: click._id, startedAt: click.createdAt || now, verifyAt: 0 };
+    await users.updateOne(
+      { _id: u.id, [`taskState.${id}.status`]: { $ne: 'done' } },
+      { $set: { [`taskState.${id}`]: st } },
+    );
+    const finalUrl = buildCpaTrackingUrl(t.url, click._id);
+    return { task: publicTask(t, { id: u.id, taskState: { [id]: st } }), url: finalUrl };
+  }
+
   let st = cur;
   if (!cur) { // الوقت من الخادم لا من العميل
     st = { status: 'started', verifyAt: Date.now() + (Number(t.verifySeconds) || 10) * 1000 };
@@ -1207,7 +3228,7 @@ async function isChatMember(chat, userId) {
    • story : نشر قصة بصورة task.storyImage ورابط الإحالة. تيليجرام لا يتيح للبوتات قراءة القصص، فلا يمكن التحقق منها آليًا؛
              المهمة تعتمد على مدة الانتظار verifySeconds فقط (الأفضل رفع مكافأتها قليلًا أو جعلها أقل قيمة من مهمتي البيو والاسم).
    شرط التحقق: أن يكون المستخدم قد فتح البوت (Start) مرة على الأقل، وإلا يرفض تيليجرام getChat. */
-const CHECKS = ['bio', 'name', 'story'];
+const CHECKS = ['bio', 'name', 'story', 'cpa'];
 async function profileInfo(userId) {
   if (!BOT_TOKEN) return null;
   try {
@@ -1246,6 +3267,44 @@ U.post('/tasks/claim', wrap(async (req) => {
   const p = `taskState.${id}`, st = (u.taskState || {})[id];
   if (st?.status === 'done') fail('task_done', 409);
   if (!st) fail('task_pending', 409);
+  if (isCpaTask(t)) {
+    if (st.cpaStatus === 'rejected') fail('task_rejected', 409, { message: 'لم يُقبل التحويل من شبكة العروض' });
+    if (st.status !== 'started' || st.cpaStatus !== 'approved' || !st.clickId) {
+      fail('task_pending', 409, { message: 'بانتظار تأكيد التحويل من شبكة العروض' });
+    }
+    const now = Date.now();
+    // قفل ذري على سجل النقرة لمنع الاستلام المزدوج المتزامن نهائيًا
+    const lockedClick = await cpaClicksC.findOneAndUpdate(
+      { _id: st.clickId, uid: u.id, taskId: id, status: 'approved' },
+      { $set: { status: 'done', claimedAt: now, updatedAt: now } },
+      { returnDocument: 'before' },
+    );
+    if (!lockedClick) {
+      const latestClick = await cpaClicksC.findOne({ _id: st.clickId, uid: u.id, taskId: id });
+      if (latestClick?.status === 'done') fail('task_done', 409);
+      if (latestClick?.status === 'rejected') fail('task_rejected', 409, { message: 'لم يُقبل التحويل من شبكة العروض' });
+      fail('task_pending', 409, { message: 'بانتظار تأكيد التحويل من شبكة العروض' });
+    }
+    const day = dayKey(now);
+    const taskRw = r2(Number(lockedClick.reward ?? t.reward) || 0);
+    const nu = await credit(
+      { _id: u.id, [`${p}.status`]: 'started', [`${p}.cpaStatus`]: 'approved' },
+      'task',
+      taskRw,
+      { ref: `عرض CPA: ${t.title}` },
+      { set: { [p]: { status: 'done', cpaStatus: 'done', clickId: st.clickId, claimedAt: now, verifyAt: 0 } }, inc: { completed: 1, [`taskDays.${day}`]: 1 } },
+    );
+    if (!nu) {
+      // استرجاع حالة النقرة فقط إن لم يُحدّث المستخدم (حماية ضد أي خطأ عابر)
+      const freshU = await getUser(u.id);
+      if (freshU?.taskState?.[id]?.status === 'done') fail('task_done', 409);
+      await cpaClicksC.updateOne({ _id: st.clickId, status: 'done' }, { $set: { status: 'approved', updatedAt: Date.now() }, $unset: { claimedAt: '' } }).catch(() => {});
+      fail('task_pending', 409);
+    }
+    logUserActivity(u.id, { type: 'cpa_claim', title: 'استلام مكافأة عرض CPA', detail: t.title, amount: taskRw, at: now }).catch(() => {});
+    await recordComboAction(req.u.id, 'task').catch(() => {});
+    return { profile: await profileOf((await getUser(req.u.id)) || nu), reward: taskRw, task: publicTask(t, nu) };
+  }
   if (t.check === 'story' && !st.openedAt) fail('story_not_opened', 409, { message: 'افتح محرر القصة أولًا' });
   if (Date.now() < st.verifyAt) fail('task_pending', 409, { wait: Math.ceil((st.verifyAt - Date.now()) / 1000) });
   const kind = CHECKS.includes(t.check) ? t.check : '';
@@ -1284,6 +3343,7 @@ async function repairTasksForUser(u, { taskQuery = '', force = false, strictVeri
   const ts = fresh.taskState || {};
 
   let targets = allTasks.filter((t) => {
+    if (isCpaTask(t)) return false;
     const st = ts[t.id];
     if (st?.status === 'done') return false;
     if (q) {
@@ -1540,6 +3600,15 @@ U.post('/ads/claim', limiter('adsclaim', 30, 60000, (r) => r.u.id), wrap(async (
   if (((u.adDays || {})[day] || 0) >= limit) fail('ads_limit', 409);
   const nextAt = u.lastAd ? u.lastAd + a.cooldown * 1000 : 0;
   if (nextAt && now < nextAt) fail('ads_wait', 429, { wait: Math.ceil((nextAt - now) / 1000) });
+  // منع تكرار نفس معرّف حدث الإعلان (ymid/eventId) إذا أُرسل من مزوّد الإعلان
+  const adEventId = String(req.body?.ymid || req.body?.eventId || '').trim().slice(0, 128);
+  if (adEventId && adImps) {
+    try {
+      await adImps.insertOne({ _id: `claim:${u.id}:${adEventId}`, provider: 'claim_dedup', ymid: adEventId, uid: u.id, eventType: 'claim', at: now });
+    } catch (e) {
+      if (e.code === 11000) fail('ads_duplicate', 409);
+    }
+  }
 
   const hhMult = hhMultOf(u, now);
   const adRw = r2(Number(a.reward) * hhMult);
@@ -1607,6 +3676,7 @@ U.post('/contest/verify', limiter('contestv', 10, 60000, (r) => r.u.id), wrap(as
 // POST /api/withdraw — خصم ذرّي: التحقق من الرصيد والخصم في تحديث واحد
 U.post('/withdraw', limiter('withdraw', 5, 60000, (r) => r.u.id), wrap(async (req) => {
   const u = req.u, c = await CFG(), b = req.body || {};
+  if (c.withdrawEnabled === false) fail('withdraw_disabled', 403, { message: 'طلبات السحب متوقفة مؤقتًا من الإدارة' });
   const amount = r2(Number(b.amount)), address = String(b.addr ?? b.address ?? '').trim();
   const isBank = b.method === 'bank' || b.type === 'bank';
   let m, label; const rec = {};
@@ -1622,9 +3692,33 @@ U.post('/withdraw', limiter('withdraw', 5, 60000, (r) => r.u.id), wrap(async (re
     label = m.name + (String(m.id).startsWith('usdt') ? ` ${m.sub}` : '');
     Object.assign(rec, { type: 'crypto', ...(b.network ? { network: String(b.network).trim().slice(0, 40) } : {}) });
   }
-  if (!(amount > 0) || amount < Math.max(m.min || 0, c.minWithdraw)) fail('below_min');
-  if (amount > u.balance) fail('insufficient', 402);
+  const minAllowed = Math.max(Number(m.min) || 0, Number(c.minWithdraw) || WITHDRAW_MIN_DEFAULT);
+  if (!(amount > 0) || amount < minAllowed) fail('below_min');
+  // قراءة الحالة الموثّقة مباشرة من قاعدة البيانات قبل أي خصم أو إنشاء طلب سحب
+  const freshUser = await getUser(u.id);
+  if (!freshUser) fail('not_found', 404);
+  if (amount > freshUser.balance) fail('insufficient', 402);
+  const adsThreshold = Math.max(0, Number(c.withdrawAdsThreshold ?? WITHDRAW_ADS_THRESHOLD_DEFAULT));
+  const adsRequired = Math.max(0, Math.round(Number(c.withdrawAdsRequired ?? WITHDRAW_ADS_REQUIRED_DEFAULT)));
+  const amountCents = Math.round(amount * 100);
+  const thresholdCents = Math.round(adsThreshold * 100);
+  if (adsRequired > 0 && amountCents >= thresholdCents) {
+    const completedAds = adsTotalOf(freshUser);
+    if (!Number.isSafeInteger(completedAds) || completedAds < adsRequired) {
+      const safeCompleted = Number.isSafeInteger(completedAds) && completedAds >= 0 ? completedAds : 0;
+      const remaining = Math.max(0, adsRequired - safeCompleted);
+      fail('withdraw_ads_required', 409, {
+        success: false,
+        adsTotal: safeCompleted,
+        completed: safeCompleted,
+        required: adsRequired,
+        remaining,
+        message: `يجب إكمال ${adsRequired} مشاهدة إعلانية موثقة قبل السحب (المتبقي ${remaining})`,
+      });
+    }
+  }
   const now = Date.now();
+  if (!isBank && m?.id) rec.methodId = m.id;
   const w = { id: `w${now}${crypto.randomBytes(2).toString('hex')}`, method: label, amount, fee: m.fee || 0, address, status: 'pending', at: now, ...rec };
   const nu = await mutate(
     { _id: u.id, balance: { $gte: amount }, $or: [{ lastWithdrawAt: { $exists: false } }, { lastWithdrawAt: { $lte: now - 30000 } }] },
@@ -4730,6 +6824,73 @@ const isPaid = { $in: ['paid', 'approved'] };
 const listTasks = async () => (await tasksC.find({}).sort({ ord: 1 }).toArray()).map(({ _id, ord, ...t }) => t); // eslint-disable-line no-unused-vars
 const listPromos = async () => (await promos.find({}).sort({ createdAt: -1 }).toArray()).map(({ _id, ...p }) => p); // eslint-disable-line no-unused-vars
 
+async function getCpaSummaryStats() {
+  if (!cpaClicksC) return { clicks: 0, pending: 0, approved: 0, rejected: 0, done: 0, paidOut: 0, conversionRate: 0 };
+  const [r = {}] = await cpaClicksC.aggregate([
+    {
+      $group: {
+        _id: null,
+        clicks: { $sum: 1 },
+        pending: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] } },
+        approved: { $sum: { $cond: [{ $eq: ['$status', 'approved'] }, 1, 0] } },
+        rejected: { $sum: { $cond: [{ $eq: ['$status', 'rejected'] }, 1, 0] } },
+        done: { $sum: { $cond: [{ $eq: ['$status', 'done'] }, 1, 0] } },
+        paidOut: { $sum: { $cond: [{ $eq: ['$status', 'done'] }, { $ifNull: ['$reward', 0] }, 0] } },
+      },
+    },
+  ]).toArray().catch(() => []);
+  const clicks = Number(r.clicks) || 0;
+  const converted = (Number(r.approved) || 0) + (Number(r.done) || 0);
+  return {
+    clicks,
+    pending: Number(r.pending) || 0,
+    approved: Number(r.approved) || 0,
+    rejected: Number(r.rejected) || 0,
+    done: Number(r.done) || 0,
+    paidOut: r2(Number(r.paidOut) || 0),
+    conversionRate: clicks > 0 ? r2((converted / clicks) * 100) : 0,
+  };
+}
+
+async function getCpaPerOfferStats() {
+  if (!cpaClicksC) return [];
+  const rows = await cpaClicksC.aggregate([
+    {
+      $group: {
+        _id: '$taskId',
+        clicks: { $sum: 1 },
+        pending: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] } },
+        approved: { $sum: { $cond: [{ $eq: ['$status', 'approved'] }, 1, 0] } },
+        rejected: { $sum: { $cond: [{ $eq: ['$status', 'rejected'] }, 1, 0] } },
+        done: { $sum: { $cond: [{ $eq: ['$status', 'done'] }, 1, 0] } },
+        paidOut: { $sum: { $cond: [{ $eq: ['$status', 'done'] }, { $ifNull: ['$reward', 0] }, 0] } },
+      },
+    },
+  ]).toArray().catch(() => []);
+  return rows.map((r) => {
+    const clicks = Number(r.clicks) || 0;
+    const converted = (Number(r.approved) || 0) + (Number(r.done) || 0);
+    return {
+      taskId: r._id,
+      clicks,
+      pending: Number(r.pending) || 0,
+      approved: Number(r.approved) || 0,
+      rejected: Number(r.rejected) || 0,
+      done: Number(r.done) || 0,
+      paidOut: r2(Number(r.paidOut) || 0),
+      conversionRate: clicks > 0 ? r2((converted / clicks) * 100) : 0,
+    };
+  });
+}
+
+async function listTasksWithCpaStats() {
+  const [list, perOffer] = await Promise.all([listTasks(), getCpaPerOfferStats()]);
+  const map = new Map(perOffer.map((x) => [x.taskId, x]));
+  return list.map((t) => (isCpaTask(t)
+    ? { ...t, cpaStats: map.get(t.id) || { taskId: t.id, clicks: 0, pending: 0, approved: 0, rejected: 0, done: 0, paidOut: 0, conversionRate: 0 } }
+    : t));
+}
+
 const ADMIN = {
   login: (b) => {
     if (!ADMIN_USER || !ADMIN_PASS || !safeEq(b.username || '', ADMIN_USER) || !safeEq(b.password || '', ADMIN_PASS)) fail('bad_login', 401);
@@ -4792,6 +6953,7 @@ const ADMIN = {
       miningPrincipalTotal: r2(a.miningPrincipalTotal || 0),
       miningPendingProfit: r2(a.miningPendingProfit || 0),
       miningNetProfit,
+      cpa: await getCpaSummaryStats(),
     } };
   },
   /* النشطون الآن: «في التطبيق الآن» = آخر طلب موقّع خلال 90 ثانية (lastSeen يُحدَّث مع كل طلب، والتطبيق يرسل /ping كل 30 ثانية وهو ظاهر)،
@@ -5083,37 +7245,96 @@ const ADMIN = {
     await supportC.deleteOne({ _id: id });
     return { ok: true };
   },
-  settings: async () => ({ settings: await RAW() }),
+  settings: async () => ({
+    settings: await RAW(),
+    cpaConfig: {
+      postbackConfigured: !!CPA_POSTBACK_SECRET,
+      hmacEnabled: !!CPA_HMAC_SECRET,
+      ipAllowlistEnabled: CPA_ALLOWED_IPS.length > 0,
+      postbackUrlTemplate: `${PUBLIC_URL || 'https://YOUR-RAILWAY-DOMAIN'}/postback/cpa?secret=YOUR_CPA_POSTBACK_SECRET&click_id={subid}&tx_id={transaction_id}&status={status}&payout={payout}`,
+    },
+  }),
   saveSettings: async (b) => {
     if (!b.settings || typeof b.settings !== 'object') fail('bad_value');
     const s = { ...b.settings }; delete s.demo; delete s._id;
     for (const k of Object.keys(s)) if (k.startsWith('$') || k.includes('.')) delete s[k];
-    if (s.ads !== undefined) s.ads = sanitizeAds(s.ads, (await RAW()).ads); // أرقام آمنة فقط (مكافأة/مؤقت/مدة/حد يومي)
-    if (s.crash !== undefined) s.crash = sanitizeCrash(s.crash, (await RAW()).crash); // قواعد لعبة الصاروخ ضمن حدود آمنة
-    if (s.treasure !== undefined) s.treasure = sanitizeTreasure(s.treasure, (await RAW()).treasure); // قواعد لعبة الكنز
+    const cur = await RAW();
+    if (s.ads !== undefined) s.ads = sanitizeAds(s.ads, cur.ads); // أرقام آمنة فقط (مكافأة/مؤقت/مدة/حد يومي)
+    if (s.crash !== undefined) s.crash = sanitizeCrash(s.crash, cur.crash); // قواعد لعبة الصاروخ ضمن حدود آمنة
+    if (s.treasure !== undefined) s.treasure = sanitizeTreasure(s.treasure, cur.treasure); // قواعد لعبة الكنز
+    if (s.withdrawAdsRequired !== undefined) {
+      const n = Math.round(Number(s.withdrawAdsRequired));
+      if (!Number.isFinite(n) || n < 0 || n > 1000000) fail('bad_value');
+      s.withdrawAdsRequired = n;
+    }
+    if (s.withdrawAdsThreshold !== undefined) {
+      const n = r2(Number(s.withdrawAdsThreshold));
+      if (!Number.isFinite(n) || n < 0 || n > 100000) fail('bad_value');
+      s.withdrawAdsThreshold = n;
+    }
+    if (s.cpa !== undefined && typeof s.cpa === 'object' && s.cpa !== null) {
+      s.cpa = {
+        enabled: s.cpa.enabled !== false,
+        networkName: String(s.cpa.networkName || '').trim().slice(0, 60),
+        postbackNote: String(s.cpa.postbackNote || '').trim().slice(0, 300),
+      };
+    }
     if (Object.keys(s).length) await settingsC.updateOne({ _id: 'main' }, { $set: s }, { upsert: true });
     cfgCache = { at: 0, v: null };
     return { settings: await RAW() };
   },
-  tasks: async () => ({ tasks: await listTasks() }),
+  cpaStats: async () => {
+    const [summary, perOffer] = await Promise.all([getCpaSummaryStats(), getCpaPerOfferStats()]);
+    return {
+      summary,
+      offers: perOffer,
+      config: {
+        postbackConfigured: !!CPA_POSTBACK_SECRET,
+        hmacEnabled: !!CPA_HMAC_SECRET,
+        ipAllowlistEnabled: CPA_ALLOWED_IPS.length > 0,
+        postbackUrlTemplate: `${PUBLIC_URL || 'https://YOUR-RAILWAY-DOMAIN'}/postback/cpa?secret=YOUR_CPA_POSTBACK_SECRET&click_id={subid}&tx_id={transaction_id}&status={status}&payout={payout}`,
+      },
+    };
+  },
+  tasks: async () => ({ tasks: await listTasksWithCpaStats() }),
   saveTask: async (b) => {
     const t = { ...(b.task || {}) }; if (!String(t.title || '').trim()) fail('bad_value');
     t.reward = Number(t.reward); if (!Number.isFinite(t.reward) || t.reward < 0) fail('bad_value');
     if (!t.id) t.id = `t${Date.now().toString(36)}`;
     t.id = String(t.id); if (!ID_RE.test(t.id)) fail('bad_value');
-    delete t._id; delete t.ord; delete t.status; delete t.verifyAt;
-    // نوع التحقق الاختياري للمهمة: bio | name | story (فارغ = المهمة العادية)
-    t.check = CHECKS.includes(t.check) ? t.check : '';
+    delete t._id; delete t.ord; delete t.status; delete t.verifyAt; delete t.cpaStats; delete t.cpaStatus;
+    const isCpa = t.type === 'cpa' || t.check === 'cpa';
+    t.title = String(t.title).trim().slice(0, 140);
+    t.description = String(t.description || '').trim().slice(0, 2000);
+    t.url = String(t.url || '').trim().slice(0, 1000);
     t.sticker = /^[a-z0-9-]{1,40}$/.test(String(t.sticker || '').trim()) ? String(t.sticker).trim() : '';
-    t.verifySeconds = Math.min(3600, Math.max(0, Math.round(Number(t.verifySeconds) || 0))); // 0 = الافتراضي (10 ث للعادية، 60 ث للقصة)
-    t.checkText = String(t.checkText || '').trim().slice(0, 60);
-    t.storyImage = String(t.storyImage || '').trim().slice(0, 500);
-    if (t.check === 'story' && !/^https:\/\//i.test(t.storyImage)) fail('bad_value'); // shareToStory يتطلب رابط https للصورة
-    const old =await tasksC.findOne({ _id: t.id }, { projection: { ord: 1 } });
+    t.active = t.active !== false;
+    if (isCpa) {
+      t.type = 'cpa';
+      t.check = 'cpa';
+      t.minutes = Math.round(Number(t.minutes));
+      if (!Number.isInteger(t.minutes) || t.minutes < 1 || t.minutes > 1440) fail('bad_value');
+      if (t.reward < 0.01 || Math.abs(Math.round(t.reward * 100) - t.reward * 100) > 1e-7) fail('bad_value');
+      if (!t.description) fail('bad_value');
+      if (!isValidCpaTemplate(t.url)) fail('bad_value');
+      t.offerId = String(t.offerId || '').trim().slice(0, 128);
+      t.network = String(t.network || '').trim().slice(0, 60);
+      t.verifySeconds = 0;
+      t.checkText = '';
+      t.storyImage = '';
+    } else {
+      // نوع التحقق الاختياري للمهمة: bio | name | story (فارغ = المهمة العادية)
+      t.check = CHECKS.includes(t.check) && t.check !== 'cpa' ? t.check : '';
+      t.verifySeconds = Math.min(3600, Math.max(0, Math.round(Number(t.verifySeconds) || 0))); // 0 = الافتراضي (10 ث للعادية، 60 ث للقصة)
+      t.checkText = String(t.checkText || '').trim().slice(0, 60);
+      t.storyImage = String(t.storyImage || '').trim().slice(0, 500);
+      if (t.check === 'story' && !/^https:\/\//i.test(t.storyImage)) fail('bad_value'); // shareToStory يتطلب رابط https للصورة
+    }
+    const old = await tasksC.findOne({ _id: t.id }, { projection: { ord: 1 } });
     await tasksC.replaceOne({ _id: t.id }, { _id: t.id, ...t, ord: old ? old.ord : Date.now() }, { upsert: true });
-    return { tasks: await listTasks() };
+    return { tasks: await listTasksWithCpaStats() };
   },
-  deleteTask: async (b) => { await tasksC.deleteOne({ _id: String(b.id || '') }); return { tasks: await listTasks() }; },
+  deleteTask: async (b) => { await tasksC.deleteOne({ _id: String(b.id || '') }); return { tasks: await listTasksWithCpaStats() }; },
   promos: async () => ({ promos: await listPromos() }),
   savePromo: async (b) => {
     const p = { ...(b.promo || {}), code: String(b.promo?.code || '').trim().toUpperCase().slice(0, 40) };
@@ -5804,6 +8025,99 @@ app.post('/api/admin/:action', limiter('admin', 60, 60000), (req, res, next) => 
   }
   run().then((out) => res.json(out), next);
 });
+
+
+/* ═══════════════ لوحة الإدارة الموحّدة (البوت + المتصفح /admin) ═══════════════ */
+const adminCore = createAdminCore({
+  getCollections: () => ({ users, tasksC, promos, settingsC, cpaClicksC, adminUsersC, adminAuditC }),
+  CFG,
+  RAW,
+  resetCfgCache: () => { cfgCache = { at: 0, v: null }; },
+  r2,
+  rnd,
+  dayKey,
+  fullName,
+  getUser,
+  credit,
+  tgCall,
+  safeEq,
+  fail,
+  escRe,
+  isCpaTask,
+  isValidCpaTemplate,
+  getCpaSummaryStats,
+  getCpaPerOfferStats,
+  sweepDueMiningCycles,
+  adsTotalOf,
+  env: {
+    OWNER_TG_IDS: process.env.OWNER_TG_IDS || ADMIN_TG_ID,
+    ADMIN_TG_ID,
+    ADMIN_TG_IDS: process.env.ADMIN_TG_IDS || '',
+    ADMIN_SESSION_SECRET: process.env.ADMIN_SESSION_SECRET || ADMIN_SECRET,
+    ADMIN_SECRET,
+    ADMIN_USER,
+    ADMIN_PANEL_PASSWORD: process.env.ADMIN_PANEL_PASSWORD || ADMIN_PASS,
+    ADMIN_PASS,
+    BOT_TOKEN,
+  },
+});
+
+const adminBot = createAdminBot({
+  adminCore,
+  tgCall,
+  publicUrl: PUBLIC_URL,
+});
+
+function parseCookies(req) {
+  const out = {};
+  const raw = String(req.headers.cookie || '');
+  raw.split(';').forEach((part) => {
+    const idx = part.indexOf('=');
+    if (idx > 0) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  });
+  return out;
+}
+
+function getWebAdminActor(req) {
+  const cookies = parseCookies(req);
+  const tok = cookies.ms_admin_sess || String(req.headers['x-admin-session'] || '').trim();
+  return adminCore.verifyWebSession(tok);
+}
+
+app.get('/admin', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(ADMIN_WEB_HTML);
+});
+
+app.post('/admin/api/login', limiter('webadminlogin', 8, 15 * 60000), wrap(async (req, res) => {
+  const { token, actor } = await adminCore.loginWeb(req.body || {});
+  const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  res.setHeader(
+    'Set-Cookie',
+    `ms_admin_sess=${encodeURIComponent(token)}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=${12 * 3600}${isSecure ? '; Secure' : ''}`,
+  );
+  await adminCore.logAudit(actor, { action: 'auth.login', targetType: 'session', targetId: actor.id, ip: getClientIp(req) });
+  return { ok: true, actor };
+}));
+
+app.post('/admin/api/logout', (req, res) => {
+  res.setHeader('Set-Cookie', 'ms_admin_sess=; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.get('/admin/api/me', (req, res) => {
+  const actor = getWebAdminActor(req);
+  if (!actor) return res.status(401).json({ success: false, code: 'unauthorized' });
+  return res.json({ actor });
+});
+
+app.post('/admin/api/action', limiter('webadminapi', 90, 60000), wrap(async (req) => {
+  const actor = getWebAdminActor(req);
+  if (!actor) fail('unauthorized', 401, { message: 'يرجى تسجيل الدخول أولاً' });
+  const { action, payload } = req.body || {};
+  if (!action || typeof action !== 'string') fail('bad_value', 400);
+  return adminCore.execAdmin(actor, action, payload || {}, { ip: getClientIp(req) });
+}));
 
 // يُركَّب بعد مسار الأدمن حتى لا يمرّ /api/admin عبر التحقق من تيليجرام
 app.use('/api', U);
