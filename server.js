@@ -2478,7 +2478,7 @@ app.get('/offer', async (req, res) => {
   let uid = null;
   try {
     await ensureMongo();
-    const click = await cpaClicksC.findOne({ clickId: c }, { projection: { uid: 1 } });
+    const click = await cpaClicksC.findOne({ _id: c }, { projection: { uid: 1 } });
     uid = click?.uid || null;
   } catch {}
   if (!uid) return res.status(400).type('text/plain; charset=utf-8').send('رابط المهمة غير مكتمل. ارجع إلى التطبيق وافتح المهمة من قسم عروض CPA حتى يُحتسب إكمالك على حسابك.');
@@ -3198,7 +3198,12 @@ app.all('/postback/mylead-wall', limiter('cpapb', 300, 60000), wrap(async (req) 
     // وما بعده بالمبلغ الدولاري المعروض نفسه. الخسارة محصورة مرة واحدة لكل مستخدم.
     // مهمة لعبة عالمية فردية بدأها المستخدم: يُعتمد إكماله عليها ليستلم $0.70 من التطبيق،
     // دون إضافة تلقائية مزدوجة من الجدار. كل إكمال مؤكد يعتمد مهمة لعبة واحدة بدأها.
-    const gameClick = await cpaClicksC.findOne({ uid, taskId: /^game-/, status: 'pending' }, { sort: { createdAt: 1 } });
+    const pendingClicks = await cpaClicksC.find({ uid, status: 'pending' }).sort({ createdAt: 1 }).toArray();
+    let gameClick = null;
+    for (const pc of pendingClicks) {
+      const td = await tasksC.findOne({ _id: pc.taskId }, { projection: { url: 1 } });
+      if (td && /[?&]t=game-/.test(String(td.url || ''))) { gameClick = pc; break; }
+    }
     if (gameClick) {
       const dup = await cpaClicksC.findOne({ txId, status: { $in: ['approved', 'done'] } }, { projection: { _id: 1 } });
       if (dup) return { ok: true, status: 'approved', duplicate: true };
