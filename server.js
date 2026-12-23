@@ -2470,7 +2470,7 @@ const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, re
    إلى /postback/cpa فيُعتمد الإكمال صارماً هناك فقط. */
 app.get('/offer', async (req, res) => {
   const c = String(req.query.c || '');
-  const isWall = String(req.query.t || '') === 'wall';
+  const isWall = String(req.query.t || '') === 'wall' || String(req.query.t || '').startsWith('game-');
   const t = 'wall'; const n = 1;
   if (!isWall) { res.status(410).type('html').send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><body style="font-family:system-ui;background:#070d19;color:#f1f5f9;text-align:center;padding:40px 18px"><h1>هذه المهمة توقفت نهائياً</h1><p>ارجع إلى التطبيق واستعمل «العروض العالمية المجانية».</p></body></html>'); return; }
   let ok = /^cpa_[a-f0-9]{16,}$/i.test(c);
@@ -3252,6 +3252,17 @@ app.all('/postback/mylead-wall', limiter('cpapb', 300, 60000), wrap(async (req) 
     if (!(payoutEur > 0)) fail('bad_payout', 400);
     // استثمار في المستخدم بأمر المالك: أول إكمال عالمي لكل مستخدم = $0.70 مرة واحدة فقط،
     // وما بعده بالمبلغ الدولاري المعروض نفسه. الخسارة محصورة مرة واحدة لكل مستخدم.
+    // مهمة لعبة عالمية فردية بدأها المستخدم: يُعتمد إكماله عليها ليستلم $0.70 من التطبيق،
+    // دون إضافة تلقائية مزدوجة من الجدار. كل إكمال مؤكد يعتمد مهمة لعبة واحدة بدأها.
+    const gameClick = await cpaClicksC.findOne({ uid, taskId: /^game-/, status: 'pending' }, { sort: { createdAt: 1 } });
+    if (gameClick) {
+      const dup = await cpaClicksC.findOne({ txId, status: { $in: ['approved', 'done'] } }, { projection: { _id: 1 } });
+      if (dup) return { ok: true, status: 'approved', duplicate: true };
+      await cpaClicksC.updateOne({ _id: gameClick._id, status: 'pending' }, { $set: { status: 'approved', txId, payout: payoutEur, offerId: String(q.destination_program_id || q.program_id || gameClick.offerId || ''), network: 'MyLead OfferWall', updatedAt: Date.now() } });
+      await users.updateOne({ _id: uid, [`taskState.${gameClick.taskId}.status`]: 'started' }, { $set: { [`taskState.${gameClick.taskId}.cpaStatus`]: 'approved' } });
+      if (BOT_TOKEN) tgCall('sendMessage', { chat_id: uid, text: '✅ <b>تأكد إكمال مهمتك العالمية!</b>\n\nارجع إلى التطبيق واضغط «استلم $0.70».', parse_mode: 'HTML' }).catch(() => {});
+      return { ok: true, status: 'approved', taskId: gameClick.taskId };
+    }
     const priorBonus = await cpaClicksC.findOne({ uid, taskId: 'mylead_wall', status: 'done', wallFirstBonus: true }, { projection: { _id: 1 } });
     // حد يومي حقيقي لمكافآت $0.70 الأولى: يقرأ dailyLimit من مهمة الجدار في الأدمن (الافتراضي 50).
     // من يصل بعد اكتمال حد اليوم يأخذ المبلغ المعروض فقط، وتبقى مكافأته الأولى $0.70 محفوظة لإكمال لاحق.
