@@ -1992,6 +1992,32 @@ const fail = (code, status = 400, extra = {}) => { throw new AppError(code, stat
    فلا يمكن لطلبين متزامنين خصم نفس الرصيد مرتين أو استلام نفس المكافأة مرتين. */
 let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC, aiCacheC, aiPushC, squadsC, cpaClicksC, adminUsersC, adminAuditC;
 
+/* مهام CPA العالمية العشر (AdBlueMedia Global Smart Link):
+   رابط واحد يختار تلقائياً أفضل عرض متاح حسب دولة كل مستخدم وجهازه، فتعمل المهام في جميع الدول.
+   s1 يحمل click_id الفريد لهذه المحاولة (يعود في Postback عبر {s1}) وs2 يحمل رقم المهمة.
+   تُزرع مرة واحدة بـ $setOnInsert فقط، فلا تُكتب فوق تعديلات الأدمن اللاحقة على العنوان أو المكافأة أو التفعيل. */
+const CPA_SMARTLINK = 'https://hub.hoprly.com/s?p=o0J6oxRzoYJdIzw&s1={click_id}&s2=';
+const CPA_GLOBAL_TASKS = [
+  ['cpa01', 'عرض عالمي سريع', 0.70, 3],
+  ['cpa02', 'عرض اليوم في دولتك', 0.70, 3],
+  ['cpa03', 'مهمة تسجيل سهلة', 0.70, 4],
+  ['cpa04', 'تحدي العرض المتوسط', 0.70, 4],
+  ['cpa05', 'أفضل عرض متاح لك', 0.70, 5],
+  ['cpa06', 'مهمة الشركاء الذهبية', 0.70, 5],
+  ['cpa07', 'عرض المكافأة المضاعفة', 0.70, 6],
+  ['cpa08', 'تحدي النخبة العالمي', 0.70, 6],
+  ['cpa09', 'العرض الأعلى سعراً في دولتك', 0.70, 7],
+  ['cpa10', 'مهمة البطل العالمية', 0.70, 8],
+].map(([id, title, reward, minutes], i) => ({
+  _id: id, id, title, reward, minutes, ord: 100 + i,
+  description: 'افتح العرض وأكمل الخطوات المطلوبة كما تظهر لك في دولتك.\nلا تُمنح المكافأة عند الضغط أو الرجوع، بل بعد تأكيد شريك العروض إتمامك فعلياً.',
+  type: 'cpa', check: 'cpa', icon: 'target', active: true, countries: ['ALL'],
+  network: 'AdBlueMedia', offerId: '', url: CPA_SMARTLINK + id,
+}));
+async function seedCpaGlobalTasks() {
+  await Promise.all(CPA_GLOBAL_TASKS.map((t) => tasksC.updateOne({ _id: t._id }, { $setOnInsert: t }, { upsert: true })));
+}
+
 async function seedTasks() {
   const first = await metaC.updateOne({ _id: 'seeded' }, { $setOnInsert: { at: Date.now() } }, { upsert: true });
   if (!first.upsertedCount) return; // المهام الافتراضية تُزرع مرة واحدة فقط (حتى لا تعود بعد حذفها)
@@ -2030,6 +2056,7 @@ async function connect() {
     cpaClicksC.createIndex({ createdAt: -1 }),
   ]);
   await seedTasks();
+  await seedCpaGlobalTasks();
   await adminCore.ensureIndexes();
   await ensureWebhook().catch((e) => console.error('setWebhook:', e.message));
   return client;
@@ -3061,8 +3088,28 @@ async function handleCpaPostback(req, res) {
     ? r2(Math.max(0, Number(q.payout ?? q.amount ?? q.commission ?? q.revenue)))
     : 0;
   const network = String(req.params?.network || q.network || click.network || '').trim().slice(0, 60);
+  // تحقق صارم: لا اعتماد ولا مكافأة لتحويل بلا قيمة مدفوعة فعلية من الشبكة
+  if (netStatus === 'approved' && !(payout > 0)) fail('bad_payout', 400);
+
+  // منع مكافأة العرض نفسه مرتين لنفس المستخدم عبر مهام مختلفة (SmartLink قد يعيد العرض ذاته)
+  if (netStatus === 'approved' && offerIdIn) {
+    const sameOffer = await cpaClicksC.findOne(
+      { uid: click.uid, offerId: offerIdIn, status: { $in: ['approved', 'done'] }, _id: { $ne: clickId } },
+      { projection: { _id: 1 } },
+    );
+    if (sameOffer) {
+      await cpaClicksC.updateOne({ _id: clickId, status: { $ne: 'done' } }, { $set: { status: 'rejected', offerId: offerIdIn, txId: effectiveTxId, rejectedAt: now, updatedAt: now, rejectReason: 'duplicate_offer' } }).catch(() => {});
+      const dp = `taskState.${click.taskId}`;
+      await users.updateOne(
+        { _id: click.uid, [`${dp}.status`]: { $ne: 'done' } },
+        { $set: { [`${dp}.status`]: 'started', [`${dp}.cpaStatus`]: 'rejected', [`${dp}.clickId`]: clickId, [`${dp}.updatedAt`]: now } },
+      ).catch(() => {});
+      return { ok: true, status: 'rejected', duplicateOffer: true };
+    }
+  }
 
   const clickPatch = {
+    ...(offerIdIn ? { offerId: offerIdIn } : {}),
     status: netStatus,
     txId: effectiveTxId,
     payout,
@@ -3270,6 +3317,10 @@ U.post('/tasks/claim', wrap(async (req) => {
   if (isCpaTask(t)) {
     if (st.cpaStatus === 'rejected') fail('task_rejected', 409, { message: 'لم يُقبل التحويل من شبكة العروض' });
     if (st.status !== 'started' || st.cpaStatus !== 'approved' || !st.clickId) {
+      fail('task_pending', 409, { message: 'بانتظار تأكيد التحويل من شبكة العروض' });
+    }
+    const approvedClick = await cpaClicksC.findOne({ _id: st.clickId, uid: u.id, taskId: id, status: 'approved' }, { projection: { payout: 1 } });
+    if (!approvedClick || !(Number(approvedClick.payout) > 0)) {
       fail('task_pending', 409, { message: 'بانتظار تأكيد التحويل من شبكة العروض' });
     }
     const now = Date.now();
@@ -7251,7 +7302,7 @@ const ADMIN = {
       postbackConfigured: !!CPA_POSTBACK_SECRET,
       hmacEnabled: !!CPA_HMAC_SECRET,
       ipAllowlistEnabled: CPA_ALLOWED_IPS.length > 0,
-      postbackUrlTemplate: `${PUBLIC_URL || 'https://YOUR-RAILWAY-DOMAIN'}/postback/cpa?secret=YOUR_CPA_POSTBACK_SECRET&click_id={subid}&tx_id={transaction_id}&status={status}&payout={payout}`,
+      postbackUrlTemplate: `${PUBLIC_URL || 'https://YOUR-RAILWAY-DOMAIN'}/postback/cpa?secret=YOUR_CPA_POSTBACK_SECRET&click_id={s1}&tx_id={lead_id}&status={status}&payout={payout}&offer_id={campaign_id}&offer_name={campaign_name}&task={s2}`,
     },
   }),
   saveSettings: async (b) => {
@@ -7292,7 +7343,7 @@ const ADMIN = {
         postbackConfigured: !!CPA_POSTBACK_SECRET,
         hmacEnabled: !!CPA_HMAC_SECRET,
         ipAllowlistEnabled: CPA_ALLOWED_IPS.length > 0,
-        postbackUrlTemplate: `${PUBLIC_URL || 'https://YOUR-RAILWAY-DOMAIN'}/postback/cpa?secret=YOUR_CPA_POSTBACK_SECRET&click_id={subid}&tx_id={transaction_id}&status={status}&payout={payout}`,
+        postbackUrlTemplate: `${PUBLIC_URL || 'https://YOUR-RAILWAY-DOMAIN'}/postback/cpa?secret=YOUR_CPA_POSTBACK_SECRET&click_id={s1}&tx_id={lead_id}&status={status}&payout={payout}&offer_id={campaign_id}&offer_name={campaign_name}&task={s2}`,
       },
     };
   },
