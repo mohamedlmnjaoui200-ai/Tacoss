@@ -2480,17 +2480,23 @@ const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, re
    الصفحة تشرح بالعربية ثم تعرض Content Locker مضمّناً، وتمرّر
    s1=click_id وs2=رقم المهمة إلى الـLocker حتى يعودا في Postback
    إلى /postback/cpa فيُعتمد الإكمال صارماً هناك فقط. */
-app.get('/offer', (req, res) => {
+app.get('/offer', async (req, res) => {
   const c = String(req.query.c || '');
+  const isWall = String(req.query.t || '') === 'wall';
   const t = /^cpa(0[1-9]|10)$/.test(String(req.query.t || '')) ? String(req.query.t) : 'cpa01';
   const n = Number(t.slice(3));
-  const ok = /^cpa_[a-f0-9]{16,}$/i.test(c);
-  const locker = CPA_LOCKER + '&s1=' + encodeURIComponent(c) + '&s2=' + t;
+  let ok = /^cpa_[a-f0-9]{16,}$/i.test(c);
+  let locker = CPA_LOCKER + '&s1=' + encodeURIComponent(c) + '&s2=' + t;
+  if (isWall && ok) {
+    const click = await cpaClicksC.findOne({ _id: c }, { projection: { uid: 1 } }).catch(() => null);
+    if (click && click.uid) locker = 'https://reward-me.eu/728f805e-ff0e-11f1-ac51-129a1c289511?player_id=' + encodeURIComponent(String(click.uid));
+    else ok = false;
+  }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(`<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<title>مهمة العروض ${n} — Money Slayer</title>
+<title>${isWall ? 'عروض عالمية مجانية' : 'مهمة العروض ' + n} — Money Slayer</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif}
 body{background:#070d19;color:#f1f5f9;min-height:100vh;padding:18px 14px 34px}
@@ -2514,10 +2520,10 @@ iframe{width:100%;height:620px;border:0;display:block;background:#fff}
 .err{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.5);border-radius:18px;padding:20px;text-align:center;line-height:1.9;margin-top:14px}
 </style></head><body><div class="wrap">
 <section class="hero">
-<span class="badge">مهمة الشركاء رقم ${n} من 10</span>
+<span class="badge">${isWall ? 'عروض عالمية — متاحة لجميع الدول' : 'مهمة الشركاء رقم ' + n + ' من 10'}</span>
 <h1>اختر عرضاً واحداً وأكمله<br/>لتربح مكافأتك</h1>
-<div class="reward">+$0.70</div>
-<p class="sub">تُضاف المكافأة إلى رصيدك بعد تأكيد شريك العروض إتمامك فعلياً، لا بمجرد الضغط أو الرجوع إلى التطبيق.</p>
+<div class="reward">${isWall ? '+$0.70 أول إكمال' : '+$0.70'}</div>
+<p class="sub">${isWall ? 'اختر أي عرض مجاني من القائمة وأكمله: أول إكمال لك يمنحك $0.70 تُضاف تلقائياً إلى رصيدك بعد تأكيد الشريك، وكل عرض بعده بالمبلغ بالدولار الظاهر بجانبه، دون نقاط ودون ضغط زر استلام.' : 'تُضاف المكافأة إلى رصيدك بعد تأكيد شريك العروض إتمامك فعلياً، لا بمجرد الضغط أو الرجوع إلى التطبيق.'}</p>
 </section>
 ${ok ? `
 <section class="card"><b>كيف تكمل المهمة؟</b><ol>
@@ -2534,6 +2540,9 @@ ${ok ? `
 </div></body></html>`);
 });
 
+/* تأكيد ملكية مصدر الزيارات في MyLead: ملف رمز علني على نطاق السيرفر */
+app.get('/567b6c9240d695bd0e6060f667ebb3ea.txt', (req, res) => { res.type('text/plain').send('567b6c9240d695bd0e6060f667ebb3ea'); });
+app.get('/567b6c9240d695bd0e6060f667ebb3ea.html', (req, res) => { res.type('text/html').send('567b6c9240d695bd0e6060f667ebb3ea'); });
 app.get('/health', wrap(async () => ({ ok: true, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } })));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
@@ -3094,6 +3103,7 @@ function parseCpaPostbackStatus(raw) {
   if (['0', '-1', '2', 'rejected', 'reject', 'reversed', 'reverse', 'chargeback', 'cancelled', 'canceled', 'declined', 'failed', 'fraud', 'revoke', 'revoked'].includes(s)) {
     return 'rejected';
   }
+  if (['pending', 'pre-approved', 'preapproved', 'waiting', 'hold'].includes(s)) return 'pending';
   if (['1', 'approved', 'approve', 'completed', 'complete', 'confirmed', 'confirm', 'paid', 'credit', 'credited', 'lead', 'conversion', 'success', 'ok', 'true'].includes(s)) {
     return 'approved';
   }
@@ -3110,7 +3120,7 @@ async function handleCpaPostback(req, res) {
   const secret = String(q.secret || q.key || q.token || q.password || req.headers['x-cpa-secret'] || '').trim();
   if (!secret || !safeEq(secret, CPA_POSTBACK_SECRET)) fail('unauthorized', 403);
 
-  const clickId = String(q.click_id || q.subid || q.sub_id || q.s1 || q.aff_sub || q.tracking_id || q.cid || '').trim().slice(0, 128);
+  const clickId = String(q.click_id || q.subid || q.sub_id || q.s1 || q.aff_sub || q.ml_sub1 || q.tracking_id || q.cid || '').trim().slice(0, 128);
   if (!clickId || !/^[A-Za-z0-9_-]{8,128}$/.test(clickId)) fail('bad_click_id', 400);
 
   const txId = String(q.tx_id || q.transaction_id || q.trans_id || q.conversion_id || q.lead_id || q.event_id || q.id || '').trim().slice(0, 128);
@@ -3125,8 +3135,9 @@ async function handleCpaPostback(req, res) {
 
   const click = await cpaClicksC.findOne({ _id: clickId });
   if (!click) fail('click_not_found', 404);
+  if (netStatus === 'pending') return { ok: true, status: 'pending' };
 
-  const offerIdIn = String(q.offer_id || q.offer || q.campaign_id || '').trim().slice(0, 128);
+  const offerIdIn = String(q.offer_id || q.offer || q.campaign_id || q.program_id || '').trim().slice(0, 128);
   if (click.offerId && offerIdIn && click.offerId !== offerIdIn) fail('offer_mismatch', 409);
 
   const effectiveTxId = txId || `${clickId}:${netStatus}`;
@@ -3144,8 +3155,8 @@ async function handleCpaPostback(req, res) {
   }
 
   const now = Date.now();
-  const payout = Number.isFinite(Number(q.payout ?? q.amount ?? q.commission ?? q.revenue))
-    ? r2(Math.max(0, Number(q.payout ?? q.amount ?? q.commission ?? q.revenue)))
+  const payout = Number.isFinite(Number(q.payout ?? q.payout_decimal ?? q.amount ?? q.commission ?? q.revenue))
+    ? r2(Math.max(0, Number(q.payout ?? q.payout_decimal ?? q.amount ?? q.commission ?? q.revenue)))
     : 0;
   const network = String(req.params?.network || q.network || click.network || '').trim().slice(0, 60);
   // تحقق صارم: لا اعتماد ولا مكافأة لتحويل بلا قيمة مدفوعة فعلية من الشبكة
@@ -3218,14 +3229,79 @@ async function handleCpaPostback(req, res) {
 app.all('/postback/cpa', limiter('cpapb', 300, 60000), wrap(handleCpaPostback));
 app.all('/postback/cpa/:network', limiter('cpapb', 300, 60000), wrap(handleCpaPostback));
 
+/* Postback جدار عروض MyLead العالمي: اعتماد تلقائي بالدولار كما يظهر للمستخدم،
+   بسقف أمان فوق المبلغ المعروض للمستخدم، ومنع تكرار بمعرّف التحويل، وخصم عند الرفض/الاسترجاع. */
+app.all('/postback/mylead-wall', limiter('cpapb', 300, 60000), wrap(async (req) => {
+  const secretExpected = String(process.env.MYLEAD_POSTBACK_SECRET || CPA_POSTBACK_SECRET || '');
+  if (!secretExpected) fail('cpa_not_configured', 503);
+  const q = { ...(req.query || {}), ...(req.body && typeof req.body === 'object' ? req.body : {}) };
+  const secret = String(q.secret || q.key || q.token || '').trim();
+  if (!secret || !safeEq(secret, secretExpected)) fail('unauthorized', 403);
+  const uid = Number(q.player_id || q.uid || 0);
+  const txId = String(q.transaction_id || q.tx_id || '').trim().slice(0, 128);
+  const status = parseCpaPostbackStatus(q.status ?? '1');
+  if (!uid || !txId || !status) fail('bad_params', 400);
+  if (status === 'pending') return { ok: true, status: 'pending' };
+  const docId = 'mlw_' + txId;
+  const existing = await cpaClicksC.findOne({ _id: docId });
+  if (status === 'approved') {
+    if (existing) return { ok: true, status: 'approved', duplicate: true };
+    const pts = Math.max(0, Number(q.virtual_amount || 0));
+    const payoutEur = Math.max(0, Number(q.payout_decimal ?? q.payout ?? 0));
+    if (!(payoutEur > 0)) fail('bad_payout', 400);
+    // استثمار في المستخدم بأمر المالك: أول إكمال عالمي لكل مستخدم = $0.70 مرة واحدة فقط،
+    // وما بعده بالمبلغ الدولاري المعروض نفسه. الخسارة محصورة مرة واحدة لكل مستخدم.
+    const priorWall = await cpaClicksC.findOne({ uid, taskId: 'mylead_wall', status: 'done' }, { projection: { _id: 1 } });
+    let credit = priorWall ? r2(Math.min(pts, payoutEur * 1.10)) : 0.70;
+    if (!(credit > 0)) credit = 0.01;
+    try {
+      await cpaClicksC.insertOne({ _id: docId, uid, taskId: 'mylead_wall', offerId: String(q.destination_program_id || q.program_id || ''), network: 'MyLead OfferWall', status: 'done', txId, payout: payoutEur, reward: credit, points: pts, createdAt: Date.now(), updatedAt: Date.now() });
+    } catch (e) { if (e.code === 11000) return { ok: true, status: 'approved', duplicate: true }; throw e; }
+    await users.updateOne({ _id: uid }, { $inc: { balance: credit, totalEarned: credit } });
+    logUserActivity(uid, { type: 'cpa_postback', title: 'مكافأة عروض عالمية', detail: `MyLead OfferWall · $${credit.toFixed(2)}`, amount: credit, at: Date.now() }).catch(() => {});
+    if (BOT_TOKEN) tgCall('sendMessage', { chat_id: uid, text: `✅ <b>أُضيفت مكافأة العروض العالمية إلى رصيدك!</b>\n\n💰 المبلغ: <b>$${credit.toFixed(2)}</b>`, parse_mode: 'HTML' }).catch(() => {});
+    return { ok: true, status: 'approved', credit };
+  }
+  // rejected / reversal
+  if (existing && existing.status === 'done' && Number(existing.reward) > 0) {
+    const debit = r2(Number(existing.reward));
+    await cpaClicksC.updateOne({ _id: docId }, { $set: { status: 'rejected', updatedAt: Date.now(), rejectReason: 'reversed' } });
+    const u = await users.findOne({ _id: uid }, { projection: { balance: 1 } });
+    const take = Math.min(debit, Math.max(0, Number(u?.balance || 0)));
+    if (take > 0) await users.updateOne({ _id: uid }, { $inc: { balance: -take, totalEarned: -take } });
+    return { ok: true, status: 'rejected', reversed: take };
+  }
+  return { ok: true, status: 'rejected' };
+}));
+
+
+/* كشف دولة المستخدم من IP لعرض عروض CPA الخاصة بدولته فقط */
+const countryCache = new Map();
+async function countryOf(req) {
+  const h = String(req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || '').trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(h) && h !== 'XX') return h;
+  const ip = getClientIp(req);
+  if (!ip || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)/.test(ip)) return '';
+  const hit = countryCache.get(ip);
+  if (hit && Date.now() - hit.at < 86400000) return hit.cc;
+  let cc = '';
+  try {
+    const r = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,countryCode`, { signal: AbortSignal.timeout(2500) });
+    const j = await r.json().catch(() => ({}));
+    if (j && j.status === 'success' && /^[A-Z]{2}$/.test(String(j.countryCode || ''))) cc = String(j.countryCode);
+  } catch {}
+  countryCache.set(ip, { cc, at: Date.now() });
+  return cc;
+}
+
 U.get('/tasks', wrap(async (req) => {
   const cfg = await CFG();
   if (cfg.tasksEnabled === false) return { tasks: [], disabled: true };
-  const userCountry = String(req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || '').trim().toUpperCase();
+  const userCountry = await countryOf(req);
   const list = await tasksC.find({ active: { $ne: false } }).sort({ ord: 1 }).toArray();
   const filtered = list.filter((t) => {
     const cs = Array.isArray(t.countries) && t.countries.length ? t.countries : ['ALL'];
-    return cs.includes('ALL') || !userCountry || cs.includes(userCountry);
+    return cs.includes('ALL') || (!userCountry ? !isCpaTask(t) : cs.includes(userCountry));
   });
   return { tasks: filtered.map((t) => publicTask(t, req.u)) };
 }));
@@ -3242,6 +3318,11 @@ U.post('/tasks/start', wrap(async (req) => {
   if (cur?.status === 'done') fail('task_done', 409);
 
   if (isCpaTask(t)) {
+    const tcs = Array.isArray(t.countries) && t.countries.length ? t.countries : ['ALL'];
+    if (!tcs.includes('ALL')) {
+      const uc = await countryOf(req);
+      if (!uc || !tcs.includes(uc)) fail('country_not_allowed', 403, { message: 'هذا العرض غير متاح في دولتك' });
+    }
     if (!isValidCpaTemplate(t.url)) fail('bad_value', 400);
     const now = Date.now();
     // إعادة استخدام جلسة النقرة القائمة لنفس المستخدم والعرض عند العودة
