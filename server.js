@@ -2469,76 +2469,20 @@ const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, re
    s1=click_id وs2=رقم المهمة إلى الـLocker حتى يعودا في Postback
    إلى /postback/cpa فيُعتمد الإكمال صارماً هناك فقط. */
 app.get('/offer', async (req, res) => {
+  // السيرفر متتبّع فقط: لا صفحة ولا تصميم. يتحقق من نقرة المهمة ثم يحوّل مباشرة إلى عروض MyLead.
   const c = String(req.query.c || '');
-  const isWall = String(req.query.t || '') === 'wall' || String(req.query.t || '').startsWith('game-');
-  const t = 'wall'; const n = 1;
-  if (!isWall) { res.status(410).type('html').send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><body style="font-family:system-ui;background:#070d19;color:#f1f5f9;text-align:center;padding:40px 18px"><h1>هذه المهمة توقفت نهائياً</h1><p>ارجع إلى التطبيق واستعمل «العروض العالمية المجانية».</p></body></html>'); return; }
-  let ok = /^cpa_[a-f0-9]{16,}$/i.test(c);
-  let locker = '';
-  if (isWall && ok) {
-    const click = await cpaClicksC.findOne({ _id: c }, { projection: { uid: 1 } }).catch(() => null);
-    if (click && click.uid) locker = 'https://reward-me.eu/728f805e-ff0e-11f1-ac51-129a1c289511?player_id=' + encodeURIComponent(String(click.uid));
-    else ok = false;
-  }
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(`<!doctype html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<title>${isWall ? 'عروض عالمية مجانية' : 'مهمة العروض ' + n} — Money Slayer</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif}
-body{background:#070d19;color:#f1f5f9;min-height:100vh;padding:18px 14px 34px}
-.wrap{max-width:560px;margin:0 auto}
-.hero{background:linear-gradient(160deg,#152038,#0f172a);border:1px solid rgba(251,191,36,.35);border-radius:22px;padding:22px 18px;text-align:center;box-shadow:0 18px 44px rgba(0,0,0,.45)}
-.badge{display:inline-block;background:rgba(251,191,36,.14);color:#fbbf24;border:1px solid rgba(251,191,36,.4);border-radius:999px;padding:4px 14px;font-size:13px;font-weight:700}
-h1{font-size:24px;font-weight:900;margin:12px 0 6px;line-height:1.35}
-.reward{font-size:40px;font-weight:900;color:#fbbf24;direction:ltr}
-.sub{color:#94a3b8;font-size:14px;line-height:1.8}
-.card{background:#0f172a;border:1px solid rgba(148,179,230,.16);border-radius:18px;padding:16px;margin-top:14px}
-.card b{font-size:16px}
-ol{list-style:none;margin-top:10px;display:grid;gap:10px}
-li{display:flex;gap:10px;align-items:flex-start;font-size:15px;line-height:1.75;color:#e2e8f0}
-li em{flex:none;width:26px;height:26px;border-radius:50%;background:#fbbf24;color:#1c1104;font-style:normal;font-weight:900;display:grid;place-items:center;font-size:14px;margin-top:2px}
-.warn{border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.08)}
-.warn p{font-size:15px;line-height:1.85}
-.framebox{margin-top:14px;background:#fff;border-radius:18px;overflow:hidden;border:1px solid rgba(148,179,230,.25)}
-iframe{width:100%;height:620px;border:0;display:block;background:#fff}
-.btn{display:block;text-align:center;background:linear-gradient(90deg,#fbbf24,#f59e0b);color:#1c1104;font-weight:900;font-size:17px;text-decoration:none;border-radius:14px;padding:15px;margin-top:14px}
-.note{color:#94a3b8;font-size:13px;line-height:1.8;text-align:center;margin-top:12px}
-.err{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.5);border-radius:18px;padding:20px;text-align:center;line-height:1.9;margin-top:14px}
-</style></head><body><div class="wrap">
-<section class="hero">
-<span class="badge">${isWall ? 'عروض عالمية — متاحة لجميع الدول' : 'مهمة الشركاء رقم ' + n + ' من 10'}</span>
-<h1>اختر عرضاً واحداً وأكمله<br/>لتربح مكافأتك</h1>
-<div class="reward">${isWall ? '+$0.70 أول إكمال' : '+$0.70'}</div>
-<p class="sub">${isWall ? 'اختر أي عرض مجاني من القائمة وأكمله: أول إكمال لك يمنحك $0.70 تُضاف تلقائياً إلى رصيدك بعد تأكيد الشريك، وكل عرض بعده بالمبلغ بالدولار الظاهر بجانبه، دون نقاط ودون ضغط زر استلام.' : 'تُضاف المكافأة إلى رصيدك بعد تأكيد شريك العروض إتمامك فعلياً، لا بمجرد الضغط أو الرجوع إلى التطبيق.'}</p>
-</section>
-${ok ? `
-${isWall ? `
-<section class="card"><b>كيف تلعب وتصعد في المراحل وتربح؟</b><ol>
-<li><em>1</em><span>اختر لعبة من القائمة أسفل الصفحة، واقرأ <b>هدفها والمبلغ والمدة</b> المكتوبة عليها قبل الضغط. كل لعبة لها هدف مختلف: جمع جواهر أو عملات، أو الوصول إلى مستوى محدد، أو ترتيب معين في بطولة.</span></li>
-<li><em>2</em><span>ثبّت اللعبة من المتجر و<b>افتحها فوراً على نفس الهاتف</b> الذي ضغطت منه العرض. لا تحذفها ولا تبدّل الجهاز ولا تستعمل VPN، حتى لا ينقطع تتبع إكمالك.</span></li>
-<li><em>3</em><span>العب واصعد مرحلة بعد مرحلة: أكمل المستويات بالترتيب واجمع الجواهر أو العملات كما يطلب هدف العرض، وانتبه <b>للمدة المكتوبة</b> بجانب كل هدف، فبعض المراحل لها وقت محدد من لحظة التثبيت.</span></li>
-<li><em>4</em><span>كلما وصلت إلى مرحلة أعلى زادت مكافأتك. <b>أول إكمال مؤكد لك يمنحك $0.70</b>، وكل مرحلة أو عرض بعده بالمبلغ بالدولار الظاهر بجانبه.</span></li>
-<li><em>5</em><span>المكافأة تُضاف <b>تلقائياً إلى رصيدك</b> بعد تأكيد الشريك وصولك للمرحلة، وقد يتأخر التأكيد قليلاً، فلا تحذف اللعبة قبل ظهور المبلغ في رصيدك.</span></li>
-</ol></section>
-<section class="card"><b>نصائح للصعود أسرع:</b><ol>
-<li><em>1</em><span>ابدأ باللعبة ذات <b>الهدف الأصغر والمدة الأقصر</b> إن كنت جديداً، واترك أهداف الجواهر الكبيرة لما بعد.</span></li>
-<li><em>2</em><span>أكمل مهام اللعبة اليومية وعجلة الحظ والمكافآت المجانية داخلها، فهي تسرّع جمع الجواهر والعملات دون دفع أي مال.</span></li>
-<li><em>3</em><span>لا تشترِ أي شيء داخل اللعبة، فكل العروض هنا مجانية والدفع لا يزيد مكافأتك.</span></li>
-</ol></section>` : `
-<section class="card"><b>كيف تكمل المهمة؟</b><ol>
-<li><em>1</em><span>في قائمة العروض أسفل الصفحة اختر <b>عرضاً واحداً تفهمه</b> واضغطه.</span></li>
-<li><em>2</em><span>قد تظهر <b>إعلانات</b> داخل صفحة العرض: أغلقها بزر <b>X</b> أو تخطَّها بـ <b>Skip</b>، فهي ليست العرض نفسه، وتابع حتى زر <b>Continue</b> أو <b>Start</b>.</span></li>
-<li><em>3</em><span>أكمل المطلوب كاملاً كما يظهر لك: تثبيت تطبيق وفتحه، أو إدخال بريدك وتأكيده، أو إكمال الاستبيان حتى <b>صفحة الشكر</b>.</span></li>
-<li><em>4</em><span>عد إلى التطبيق وانتظر ظهور حالة <b>«جاهز للاستلام»</b>، فقد يتأخر تأكيد الشريك قليلاً بعد الإكمال.</span></li>
-</ol></section>`}
-<section class="card warn"><p><b>تنبيه مهم:</b> لا تدفع أي مال ولا تدخل بيانات بطاقة أبداً. إن طلب العرض دفعاً، ارجع واختر عرضاً آخر من القائمة. وإن لم تظهر لك عروض، فدولتك بلا عروض متاحة حالياً، جرّب لاحقاً.</p></section>
-<div class="framebox"><iframe src="${locker}" title="قائمة عروض الشركاء" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe></div>
-<a class="btn" href="${locker}">لم تظهر القائمة؟ افتح العروض في صفحة كاملة</a>
-<p class="note">إكمالك يُتحقق منه تلقائياً عبر تأكيد الشريك (Postback) المرتبط بمحاولتك هذه، فلا تغلق الصفحة قبل إتمام كل خطوات العرض.</p>
-` : `<div class="err"><b>رابط المهمة غير مكتمل.</b><br/>ارجع إلى التطبيق وافتح المهمة من قسم عروض CPA حتى يُحتسب إكمالك على حسابك.</div>`}
-</div></body></html>`);
+  const t = String(req.query.t || '');
+  const isWall = t === 'wall' || t.startsWith('game-');
+  if (!isWall) return res.status(410).type('text/plain; charset=utf-8').send('هذه المهمة توقفت نهائياً. ارجع إلى التطبيق واختر من العروض العالمية المجانية.');
+  if (!/^cpa_[a-f0-9]{16,}$/i.test(c)) return res.status(400).type('text/plain; charset=utf-8').send('رابط المهمة غير مكتمل. ارجع إلى التطبيق وافتح المهمة من قسم عروض CPA.');
+  let uid = null;
+  try {
+    await ensureMongo();
+    const click = await cpaClicksC.findOne({ clickId: c }, { projection: { uid: 1 } });
+    uid = click?.uid || null;
+  } catch {}
+  if (!uid) return res.status(400).type('text/plain; charset=utf-8').send('رابط المهمة غير مكتمل. ارجع إلى التطبيق وافتح المهمة من قسم عروض CPA حتى يُحتسب إكمالك على حسابك.');
+  return res.redirect(302, `https://reward-me.eu/728f805e-ff0e-11f1-ac51-129a1c289511?player_id=${encodeURIComponent(uid)}`);
 });
 
 /* تأكيد ملكية مصدر الزيارات في MyLead: ملف رمز علني على نطاق السيرفر */
