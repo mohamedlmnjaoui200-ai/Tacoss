@@ -1992,29 +1992,17 @@ const fail = (code, status = 400, extra = {}) => { throw new AppError(code, stat
    فلا يمكن لطلبين متزامنين خصم نفس الرصيد مرتين أو استلام نفس المكافأة مرتين. */
 let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC, aiCacheC, aiPushC, squadsC, cpaClicksC, adminUsersC, adminAuditC;
 
-/* مهام CPA العالمية العشر (AdBlueMedia Global Smart Link):
-   رابط واحد يختار تلقائياً أفضل عرض متاح حسب دولة كل مستخدم وجهازه، فتعمل المهام في جميع الدول.
-   s1 يحمل click_id الفريد لهذه المحاولة (يعود في Postback عبر {s1}) وs2 يحمل رقم المهمة.
-   تُزرع مرة واحدة بـ $setOnInsert فقط، فلا تُكتب فوق تعديلات الأدمن اللاحقة على العنوان أو المكافأة أو التفعيل. */
-const CPA_LANDING = 'https://tacoss-production.up.railway.app/offer?c={click_id}&t=';
-const CPA_LOCKER = 'https://unlock-content.net/?95af032';
-const CPA_GLOBAL_TASKS = [
-  ['cpa01', 'عرض عالمي سريع', 0.70, 3],
-  ['cpa02', 'عرض اليوم في دولتك', 0.70, 3],
-  ['cpa03', 'مهمة تسجيل سهلة', 0.70, 4],
-  ['cpa04', 'تحدي العرض المتوسط', 0.70, 4],
-  ['cpa05', 'أفضل عرض متاح لك', 0.70, 5],
-  ['cpa06', 'مهمة الشركاء الذهبية', 0.70, 5],
-  ['cpa07', 'عرض المكافأة المضاعفة', 0.70, 6],
-  ['cpa08', 'تحدي النخبة العالمي', 0.70, 6],
-  ['cpa09', 'العرض الأعلى سعراً في دولتك', 0.70, 7],
-  ['cpa10', 'مهمة البطل العالمية', 0.70, 8],
-].map(([id, title, reward, minutes], i) => ({
-  _id: id, id, title, reward, minutes, ord: 100 + i,
-  description: 'ستفتح صفحة عربية تشرح الخطوات وتعرض قائمة عروض الشركاء، اختر عرضاً واحداً تفهمه وأكمله.\nقد تظهر إعلانات: أغلقها بـ X أو Skip وتابع حتى Continue أو Start.\nلا تدفع أي مال ولا تدخل بيانات بطاقة؛ إن طلب العرض دفعاً اختر عرضاً آخر.\nلا تُمنح المكافأة عند الضغط أو الرجوع، بل بعد تأكيد شريك العروض عبر Postback إتمامك فعلياً.',
+/* مهمة CPA العالمية الوحيدة (MyLead OfferWall): متاحة لجميع الدول،
+   أول إكمال مؤكد $0.70 وما بعده بالمبلغ بالدولار الظاهر، والاعتماد عبر Postback فقط.
+   تُزرع مرة واحدة بـ $setOnInsert فقط، فلا تُكتب فوق تعديلات الأدمن اللاحقة.
+   مهام CPABuild/AdBlueMedia أُوقفت نهائياً بأمر المستخدم ولا تُزرع ولا تُعاد. */
+const CPA_GLOBAL_TASKS = [{
+  _id: 'cpa01', id: 'cpa01', title: 'العروض العالمية المجانية — العب واصعد في المراحل',
+  reward: 0.70, minutes: 60, ord: 100, dailyLimit: 0,
+  description: 'اختر لعبة مجانية من القائمة واقرأ هدفها والمبلغ والمدة المكتوبة عليها قبل الضغط\nثبّت اللعبة من المتجر وافتحها فوراً على نفس الهاتف، ولا تحذفها ولا تبدّل الجهاز ولا تستعمل VPN\nالعب واصعد مرحلة بعد مرحلة واجمع الجواهر أو العملات حتى تصل إلى الهدف المكتوب خلال مدته\nأمثلة الصعود: Sushi Parade مستويات 4 ثم 8 ثم 14 ثم 24 فأعلى، وFind the Teddy مراحل 5 ثم 15 ثم 30 فأعلى، وOneShot Pool جمع عملات بمراحل متصاعدة\nأول إكمال مؤكد لك يمنحك $0.70 تُضاف تلقائياً إلى رصيدك، وكل عرض بعده بالمبلغ بالدولار الظاهر بجانبه\nلا تدفع أي مال ولا تشترِ شيئاً داخل اللعبة، كل العروض هنا مجانية والمكافأة بعد تأكيد الشريك فقط',
   type: 'cpa', check: 'cpa', icon: 'target', active: true, countries: ['ALL'],
-  network: 'AdBlueMedia', offerId: '', url: CPA_LANDING + id,
-}));
+  network: 'MyLead', offerId: '', url: 'https://tacoss-production.up.railway.app/offer?c={click_id}&t=wall',
+}];
 async function seedCpaGlobalTasks() {
   await Promise.all(CPA_GLOBAL_TASKS.map((t) => tasksC.updateOne({ _id: t._id }, { $setOnInsert: t }, { upsert: true })));
 }
@@ -2483,10 +2471,10 @@ const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, re
 app.get('/offer', async (req, res) => {
   const c = String(req.query.c || '');
   const isWall = String(req.query.t || '') === 'wall';
-  const t = /^cpa(0[1-9]|10)$/.test(String(req.query.t || '')) ? String(req.query.t) : 'cpa01';
-  const n = Number(t.slice(3));
+  const t = 'wall'; const n = 1;
+  if (!isWall) { res.status(410).type('html').send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><body style="font-family:system-ui;background:#070d19;color:#f1f5f9;text-align:center;padding:40px 18px"><h1>هذه المهمة توقفت نهائياً</h1><p>ارجع إلى التطبيق واستعمل «العروض العالمية المجانية».</p></body></html>'); return; }
   let ok = /^cpa_[a-f0-9]{16,}$/i.test(c);
-  let locker = CPA_LOCKER + '&s1=' + encodeURIComponent(c) + '&s2=' + t;
+  let locker = '';
   if (isWall && ok) {
     const click = await cpaClicksC.findOne({ _id: c }, { projection: { uid: 1 } }).catch(() => null);
     if (click && click.uid) locker = 'https://reward-me.eu/728f805e-ff0e-11f1-ac51-129a1c289511?player_id=' + encodeURIComponent(String(click.uid));
@@ -3264,11 +3252,21 @@ app.all('/postback/mylead-wall', limiter('cpapb', 300, 60000), wrap(async (req) 
     if (!(payoutEur > 0)) fail('bad_payout', 400);
     // استثمار في المستخدم بأمر المالك: أول إكمال عالمي لكل مستخدم = $0.70 مرة واحدة فقط،
     // وما بعده بالمبلغ الدولاري المعروض نفسه. الخسارة محصورة مرة واحدة لكل مستخدم.
-    const priorWall = await cpaClicksC.findOne({ uid, taskId: 'mylead_wall', status: 'done' }, { projection: { _id: 1 } });
-    let credit = priorWall ? r2(Math.min(pts, payoutEur * 1.10)) : 0.70;
+    const priorBonus = await cpaClicksC.findOne({ uid, taskId: 'mylead_wall', status: 'done', wallFirstBonus: true }, { projection: { _id: 1 } });
+    // حد يومي حقيقي لمكافآت $0.70 الأولى: يقرأ dailyLimit من مهمة الجدار في الأدمن (الافتراضي 50).
+    // من يصل بعد اكتمال حد اليوم يأخذ المبلغ المعروض فقط، وتبقى مكافأته الأولى $0.70 محفوظة لإكمال لاحق.
+    const wallTask = await tasksC.findOne({ _id: 'cpa01' }, { projection: { dailyLimit: 1 } }).catch(() => null);
+    const bonusLimit = Math.max(0, Math.round(Number(wallTask?.dailyLimit ?? 0)) || 0); // صفر = بلا حد بأمر المالك
+    const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
+    let firstBonus = !priorBonus;
+    if (firstBonus && bonusLimit > 0) {
+      const todayBonuses = await cpaClicksC.countDocuments({ taskId: 'mylead_wall', status: 'done', wallFirstBonus: true, creditedAt: { $gte: dayStart.getTime() } });
+      if (todayBonuses >= bonusLimit) firstBonus = false;
+    }
+    let credit = firstBonus ? 0.70 : r2(Math.min(pts, payoutEur * 1.10));
     if (!(credit > 0)) credit = 0.01;
     try {
-      await cpaClicksC.insertOne({ _id: docId, uid, taskId: 'mylead_wall', offerId: String(q.destination_program_id || q.program_id || ''), network: 'MyLead OfferWall', status: 'done', txId, payout: payoutEur, reward: credit, points: pts, createdAt: Date.now(), updatedAt: Date.now() });
+      await cpaClicksC.insertOne({ _id: docId, uid, taskId: 'mylead_wall', offerId: String(q.destination_program_id || q.program_id || ''), network: 'MyLead OfferWall', status: 'done', txId, payout: payoutEur, reward: credit, points: pts, wallFirstBonus: firstBonus, creditedAt: Date.now(), createdAt: Date.now(), updatedAt: Date.now() });
     } catch (e) { if (e.code === 11000) return { ok: true, status: 'approved', duplicate: true }; throw e; }
     await users.updateOne({ _id: uid }, { $inc: { balance: credit, totalEarned: credit } });
     logUserActivity(uid, { type: 'cpa_postback', title: 'مكافأة عروض عالمية', detail: `MyLead OfferWall · $${credit.toFixed(2)}`, amount: credit, at: Date.now() }).catch(() => {});
@@ -3478,6 +3476,14 @@ U.post('/tasks/claim', wrap(async (req) => {
       fail('task_pending', 409, { message: 'بانتظار تأكيد التحويل من شبكة العروض' });
     }
     const now = Date.now();
+    // حد يومي حقيقي للمهمة: عدد الاستلامات المكتملة اليوم لهذه المهمة لا يتجاوز dailyLimit في الأدمن،
+    // ومن يصل بعد اكتماله يبقى تحويله معتمداً ويستلم غداً دون أن يضيع إكماله.
+    const taskDailyLimit = Math.max(0, Math.round(Number(t.dailyLimit) || 0));
+    if (taskDailyLimit > 0) {
+      const dayStart = new Date(now); dayStart.setHours(0, 0, 0, 0);
+      const claimedToday = await cpaClicksC.countDocuments({ taskId: id, status: 'done', claimedAt: { $gte: dayStart.getTime() } });
+      if (claimedToday >= taskDailyLimit) fail('daily_limit_reached', 429, { message: 'اكتمل حد هذه المهمة لليوم، إكمالك محفوظ فجرّب الاستلام غداً' });
+    }
     // قفل ذري على سجل النقرة لمنع الاستلام المزدوج المتزامن نهائيًا
     const lockedClick = await cpaClicksC.findOneAndUpdate(
       { _id: st.clickId, uid: u.id, taskId: id, status: 'approved' },
@@ -5579,7 +5585,7 @@ async function logAiChat(u, userMsg, aiReply, meta = null) {
 const CPA_AI_INSTRUCTIONS = `دليل وتعليمات شرح عروض CPA (مهم جدًا — يُطبَّق بالتفصيل الكامل عند أي سؤال عن عروض CPA):
 عندما يسأل المستخدم عن عروض CPA أو كيف ينفذها أو كيف يربح منها أو لماذا لم تُحتسب مكافأة عرض CPA أو ما معنى الحالات (معلّق / معتمد / مرفوض)، تجاوز قاعدة الإيجاز وقدّم له شرحًا احترافيًا كاملاً ومفصلاً ومنظمًا بأرقام وعناوين واضحة (بدون نجوم * أو رموز #) يغطي النقاط التالية بدقة:
 1. ما هي عروض CPA ولماذا مكافأتها مرتفعة:
-عروض CPA (الدفع مقابل إجراء فعلي) هي عروض حقيقية من شركاء إعلانات عالميين (مثل AdBlueMedia بنظام الرابط الذكي العالمي الذي يختار تلقائيًا أفضل عرض يناسب دولة المستخدم ونوع جهازه أندرويد أو آيفون أو كمبيوتر). مكافأتها مرتفعة لأن المعلن يدفع فقط مقابل تنفيذ إجراء حقيقي مكتمل وليس مجرد ضغطة رابط.
+عروض CPA في Money Slayer من MyLead فقط: مهمة «العروض العالمية المجانية» متاحة لجميع الدول، ألعاب مجانية يثبتها المستخدم ويلعب مراحلها، أول إكمال مؤكد يمنح $0.70 وكل عرض بعده بالمبلغ بالدولار الظاهر بجانبه، وتُضاف المكافأة تلقائياً بعد تأكيد الشريك عبر Postback. وتحت العالمية قد تظهر عروض سهلة مقيدة بدولة المستخدم إن توفرت. CPABuild/AdBlueMedia موقوفة نهائياً ولا تُعرض على المستخدمين.
 2. التحضير الإجباري قبل فتح أي عرض:
 أوقف أي تطبيق VPN أو Proxy أو مانع إعلانات (AdBlock) أو DNS حاجب للإعلانات تمامًا. استخدم اتصال إنترنت حقيقي ومستقر، وتجنّب وضع التصفح الخفي (Incognito) واسمح بملفات الارتباط (Cookies) لأن تتبّع العرض يعتمد عليها. وإذا كان العرض يتطلب تحميل تطبيق فتأكد من وجود مساحة تخزين كافية.
 3. خطوات تنفيذ عرض CPA من البداية حتى استلام الرصيد:
