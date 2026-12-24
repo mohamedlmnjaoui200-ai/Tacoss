@@ -1158,7 +1158,7 @@ module.exports = { createAdminCore, ROLE_LABELS, ROLE_PERMS, sanitizeCountries }
 
   return module.exports;
 })();
-const { createAdminCore } = __ADMIN_CORE_MOD;
+const { createAdminCore, sanitizeCountries } = __ADMIN_CORE_MOD;
 
 const __ADMIN_BOT_MOD = (() => {
   const module = { exports: {} };
@@ -3226,29 +3226,6 @@ U.post('/chest', wrap(async (req) => {
   if (p.done < p.goal) fail('task_pending', 409);
   const nu = await credit({ _id: u.id, chestDay: { $ne: dayKey() } }, 'gift', p.reward, { ref: 'صندوق المهام' }, { set: { chestDay: dayKey() } });
   if (!nu) fail('task_done', 409);
-  // إرسال تقرير الاستفادة من كود البرومو مباشرة إلى المستخدم في محادثة البوت على تيليجرام
-  if (BOT_TOKEN) {
-    CFG().then((cfg) => {
-      if (cfg.aiAuto?.promoBotReport === false) return;
-      const nowStr = new Date().toLocaleString('ar-u-nu-latn', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-      const text = `🎁 تقرير الاستفادة من كود البرومو — Money Slayer
-
-🎉 مبروك ${u.first_name || 'يا بطل'}! تم تفعيل كود المكافأة وإضافة الرصيد إلى حسابك بنجاح.
-
-📋 تفاصيل المكافأة:
-• الكود المُستخدم: ${code}
-• قيمة المكافأة المضافة: +$${r2(p.reward)} 💰
-• رصيدك الحالي المتاح: $${r2(nu.balance)}
-• إجمالي أرباحك حتى الآن: $${r2(nu.totalEarned)}
-• التوقيت: ${nowStr}
-
-🔥 استمر في إنجاز المهام ومشاهدة الإعلانات لمضاعفة أرباحك اليومية، ولا تنسَ أن تسأل Slayer AI عن كود برومو جديد كل 24 ساعة!`;
-      const reply_markup = WEBAPP_URL
-        ? { inline_keyboard: [[{ text: '💸 افتح التطبيق وواصل الربح', web_app: { url: WEBAPP_URL } }]] }
-        : undefined;
-      return tgCall('sendMessage', { chat_id: u.id, text, ...(reply_markup ? { reply_markup } : {}) });
-    }).catch(() => {});
-  }
   return { profile: await profileOf(nu), reward: p.reward };
 }));
 
@@ -3312,6 +3289,29 @@ U.post('/promo/redeem', limiter('promo', 10, 60000, (r) => r.u.id), wrap(async (
   if (!nu) { // طلب مكرر متزامن: تراجع عن الحجز
     await promos.updateOne({ _id: code }, { $inc: { uses: -1 }, $pull: { usedBy: { id: u.id } } });
     fail('promo_used', 409);
+  }
+  // إرسال تقرير الاستفادة من كود البرومو مباشرة إلى المستخدم في محادثة البوت على تيليجرام
+  if (BOT_TOKEN) {
+    CFG().then((cfg) => {
+      if (cfg.aiAuto?.promoBotReport === false) return;
+      const nowStr = new Date().toLocaleString('ar-u-nu-latn', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      const text = `🎁 تقرير الاستفادة من كود البرومو — Money Slayer
+
+🎉 مبروك ${u.first_name || 'يا بطل'}! تم تفعيل كود المكافأة وإضافة الرصيد إلى حسابك بنجاح.
+
+📋 تفاصيل المكافأة:
+• الكود المُستخدم: ${code}
+• قيمة المكافأة المضافة: +$${r2(p.reward)} 💰
+• رصيدك الحالي المتاح: $${r2(nu.balance)}
+• إجمالي أرباحك حتى الآن: $${r2(nu.totalEarned)}
+• التوقيت: ${nowStr}
+
+🔥 استمر في إنجاز المهام ومشاهدة الإعلانات لمضاعفة أرباحك اليومية، ولا تنسَ أن تسأل Slayer AI عن كود برومو جديد كل 24 ساعة!`;
+      const reply_markup = WEBAPP_URL
+        ? { inline_keyboard: [[{ text: '💸 افتح التطبيق وواصل الربح', web_app: { url: WEBAPP_URL } }]] }
+        : undefined;
+      return tgCall('sendMessage', { chat_id: u.id, text, ...(reply_markup ? { reply_markup } : {}) });
+    }).catch(() => {});
   }
   return { profile: await profileOf(nu), reward: p.reward };
 }));
@@ -6910,7 +6910,16 @@ const ADMIN = {
     if (b.filter === 'rich') and.push({ balance: { $gte: 5 } });
     const flt = and.length ? { $and: and } : {};
     const limit = Math.min(Number(b.limit) || 100, 500);
-    const [total, list] = await Promise.all([users.countDocuments(flt), users.find(flt).sort({ joinedAt: -1 }).limit(limit).toArray()]);
+    const [total, list] = await Promise.all([users.countDocuments(flt), b.sort === 'friends'
+        ? users.aggregate([
+          { $match: flt },
+          { $lookup: { from: 'users', localField: 'id', foreignField: 'invitedBy', as: '_inv' } },
+          { $addFields: { _n: { $size: '$_inv' } } },
+          { $project: { _inv: 0 } },
+          { $sort: { _n: -1, joinedAt: -1 } },
+          { $limit: limit },
+        ], { allowDiskUse: true }).toArray()
+        : users.find(flt).sort(b.sort === 'high' ? { balance: -1, joinedAt: -1 } : b.sort === 'name' ? { first_name: 1, last_name: 1 } : { joinedAt: -1 }).limit(limit).toArray()]);
     const counts = await users.aggregate([{ $match: { invitedBy: { $in: list.map((x) => x.id) } } }, { $group: { _id: '$invitedBy', n: { $sum: 1 } } }]).toArray();
     const cm = new Map(counts.map((x) => [x._id, x.n]));
     return { total, users: list.map((x) => ({ id: x.id, name: fullName(x), username: x.username, balance: r2(x.balance), totalEarned: r2(x.totalEarned), friends: cm.get(x.id) || 0, banned: x.banned, joinedAt: x.joinedAt })) };
@@ -7692,8 +7701,8 @@ ${userMsgs.slice(0, 60).join('\n')}`;
   // #50 — Live AI Knowledge Base Editor
   aiKnowledge: async (b) => {
     const knowledge = supClean(b?.knowledge || '').slice(0, 1500);
-    const cur = await RAW();
-    await meta.updateOne({ _id: 'config' }, { $set: { ...cur, aiKnowledge: knowledge } }, { upsert: true });
+    await settingsC.updateOne({ _id: 'main' }, { $set: { aiKnowledge: knowledge } }, { upsert: true });
+    cfgCache = { at: 0, v: null };
     return { ok: true, aiKnowledge: knowledge };
   },
   // #42 — Smart Win-Back Campaign
@@ -8174,6 +8183,10 @@ const adminBot = createAdminBot({
   publicUrl: PUBLIC_URL,
 });
 
+function getClientIp(req) {
+  return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || '';
+}
+
 function parseCookies(req) {
   const out = {};
   const raw = String(req.headers.cookie || '');
@@ -8240,7 +8253,6 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 
 module.exports = app; // للتشغيل كدالة serverless (مثل Vercel)
 
-if (require.main === module) {
   async function sendOwnerDailyReport(manual = false) {
   const now = Date.now(), day = dayKey(now), since24 = now - DAY;
   const [totalUsers, newToday, activeToday, pendingAgg, aiToday] = await Promise.all([
@@ -8286,20 +8298,6 @@ ${pendingCnt > 0 ? '🔔 لديك طلبات سحب معلّقة جاهزة لل
 }
 
 // جدولة التقرير اليومي التلقائي لصاحب التطبيق (تفحص كل 30 دقيقة)
-setInterval(async () => {
-  try {
-    if (!BOT_TOKEN || !ADMIN_TG_ID) return;
-    const raw = await RAW();
-    const aiCfg = aiAutoOf(raw.aiAuto);
-    if (!aiCfg.dailyReport) return;
-    const now = new Date();
-    const day = dayKey(now.getTime());
-    if (raw.lastDailyReportDay === day) return;
-    if (now.getUTCHours() < aiCfg.dailyReportHour) return;
-    await sendOwnerDailyReport(false);
-    console.log(`[daily-report] sent automatically for ${day}`);
-  } catch (e) { console.error('[daily-report] cron error:', e?.message); }
-}, 30 * 60 * 1000);
 
 const REMINDER_TEMPLATES = [
   (n, bal, left) => `☀️ صباح الأرباح يا ${n}!\n\nمحفظتك في Money Slayer بانتظارك اليوم (رصيدك الآن: $${bal}).${left > 0 ? ` باقي لك $${left} فقط للوصول للحد الأدنى للسحب!` : ' رصيدك جاهز للسحب الآن!'}\n\n⚡ ادخل الآن، سجّل حضورك اليومي، شاهد إعلاناتك، واطلب «كود برومو اليوم» من Slayer AI — يومك مربح بإذن الله! 🚀`,
@@ -8355,20 +8353,6 @@ async function sendUsersDailyReminders({ manual = false, force = false } = {}) {
 }
 
 // جدولة التذكير اليومي المرح والتشجيعي للمستخدمين في البوت (تفحص كل 30 دقيقة)
-setInterval(async () => {
-  try {
-    if (!BOT_TOKEN) return;
-    const raw = await RAW();
-    const aiCfg = aiAutoOf(raw.aiAuto);
-    if (!aiCfg.dailyReminder) return;
-    const now = new Date();
-    const day = dayKey(now.getTime());
-    if (raw.lastDailyReminderDay === day) return;
-    if (now.getUTCHours() < aiCfg.dailyReminderHour) return;
-    const res = await sendUsersDailyReminders({ manual: false, force: false });
-    console.log(`[daily-reminder] day=${day} sent=${res.sent} failed=${res.failed}`);
-  } catch (e) { console.error('[daily-reminder] cron error:', e?.message); }
-}, 30 * 60 * 1000);
 
 // #2 #3 #7 — Behavioral AI Trigger Engine & Churn Rescue Cron (كل 30 دقيقة، بحد أقصى تنبيه واحد كل 24 ساعة لكل مستخدم)
 let behaviorCronRunning = false;
@@ -8437,9 +8421,39 @@ async function runBehavioralAiTriggerEngine() {
     behaviorCronRunning = false;
   }
 }
+
+
+if (require.main === module) {
+setInterval(async () => {
+  try {
+    if (!BOT_TOKEN || !ADMIN_TG_ID) return;
+    const raw = await RAW();
+    const aiCfg = aiAutoOf(raw.aiAuto);
+    if (!aiCfg.dailyReport) return;
+    const now = new Date();
+    const day = dayKey(now.getTime());
+    if (raw.lastDailyReportDay === day) return;
+    if (now.getUTCHours() < aiCfg.dailyReportHour) return;
+    await sendOwnerDailyReport(false);
+    console.log(`[daily-report] sent automatically for ${day}`);
+  } catch (e) { console.error('[daily-report] cron error:', e?.message); }
+}, 30 * 60 * 1000);
+setInterval(async () => {
+  try {
+    if (!BOT_TOKEN) return;
+    const raw = await RAW();
+    const aiCfg = aiAutoOf(raw.aiAuto);
+    if (!aiCfg.dailyReminder) return;
+    const now = new Date();
+    const day = dayKey(now.getTime());
+    if (raw.lastDailyReminderDay === day) return;
+    if (now.getUTCHours() < aiCfg.dailyReminderHour) return;
+    const res = await sendUsersDailyReminders({ manual: false, force: false });
+    console.log(`[daily-reminder] day=${day} sent=${res.sent} failed=${res.failed}`);
+  } catch (e) { console.error('[daily-reminder] cron error:', e?.message); }
+}, 30 * 60 * 1000);
 setInterval(() => { runBehavioralAiTriggerEngine().catch(() => {}); }, 30 * 60 * 1000);
 setInterval(() => { sweepDueMiningCycles().catch(() => {}); }, 60 * 1000);
-
 app.listen(PORT, () => console.log(`✅ الخادم يعمل على المنفذ ${PORT}`));
   dbReady().then(() => console.log('✅ تم الاتصال بقاعدة البيانات')).catch((e) => console.error('❌ فشل الاتصال بقاعدة البيانات:', e.message));
 }
