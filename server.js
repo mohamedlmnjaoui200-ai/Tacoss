@@ -5233,7 +5233,7 @@ function orderedGeminiKeys() {
   return ready.length ? [...ready, ...cooling] : cooling;
 }
 
-async function callGemini({ system, contents, tools, model = GEMINI_MODEL, priority = 2, hasImage = false, hasAudio = false, hasTools, msgLen = 0, routeHint = 'auto' }) {
+async function callGemini({ system, contents, tools, toolConfig, model = GEMINI_MODEL, priority = 2, hasImage = false, hasAudio = false, hasTools, msgLen = 0, routeHint = 'auto' }) {
   if (!GEMINI_API_KEYS_POOL.length) return null;
   const useTools = typeof hasTools === 'boolean' ? hasTools : !!(Array.isArray(tools) && tools.length);
   const chosenModel = pickSmartModel({ model, hasImage, hasAudio, hasTools: useTools, msgLen, routeHint });
@@ -5255,6 +5255,7 @@ async function callGemini({ system, contents, tools, model = GEMINI_MODEL, prior
         generationConfig: { temperature: 0.4, maxOutputTokens: 1800 },
       };
       if (tools) payload.tools = tools;
+      if (toolConfig) payload.toolConfig = toolConfig;
       for (const { idx, key } of keys) {
         const kt = AI_TELEMETRY.keys[idx];
         const t0 = Date.now();
@@ -7713,15 +7714,131 @@ ${userMsgs.slice(0, 60).join('\n')}`;
     }
     return { ok: true, targeted: dormant.length, sent };
   },
+  // إرسال إشعار جماعي احترافي عبر بوت تيليجرام مع زر دخول مباشر لقسم محدد داخل التطبيق (بطلب من مساعد الإدارة الذكي)
+  aiBroadcast: async (b) => {
+    const text = String(b?.text || '').trim().slice(0, 2000);
+    if (!text) fail('bad_value');
+    const target = ['all', 'active_24h', 'rich_5', 'new_today', 'single'].includes(String(b?.target || 'all'))
+      ? String(b?.target || 'all')
+      : 'all';
+    const openSection = ['ads', 'tasks', 'wallet', 'invite', 'home'].includes(String(b?.openSection || 'ads'))
+      ? String(b?.openSection || 'ads')
+      : 'ads';
+    const defaultBtn = {
+      ads: 'شاهد الإعلانات واربح الآن',
+      tasks: 'افتح المهام والإعلانات الآن',
+      wallet: 'افتح المحفظة الآن',
+      invite: 'ادعُ أصدقاءك واربح',
+      home: 'افتح تطبيق Money Slayer',
+    }[openSection] || 'افتح التطبيق الآن';
+    const buttonText = String(b?.buttonText || defaultBtn).trim().slice(0, 64) || defaultBtn;
+
+    const now = Date.now();
+    let query = { banned: { $ne: true } };
+    if (target === 'single') {
+      const uid = Number(b?.userId);
+      if (!Number.isSafeInteger(uid) || uid <= 0) fail('bad_value');
+      query = { _id: uid };
+    } else if (target === 'active_24h') {
+      query = { banned: { $ne: true }, lastSeen: { $gte: now - DAY } };
+    } else if (target === 'rich_5') {
+      query = { banned: { $ne: true }, balance: { $gte: 5 } };
+    } else if (target === 'new_today') {
+      query = { banned: { $ne: true }, joinedAt: { $gte: now - DAY } };
+    }
+
+    const recipients = await users.find(query, { projection: { _id: 1 } }).toArray();
+    const ids = recipients.map((u) => Number(u._id)).filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length) return { ok: true, total: 0, sent: 0, failed: 0, queued: 0 };
+
+    const baseUrl = String(FRONTEND_URL || '').replace(/\/+$/, '');
+    const webAppUrl = baseUrl
+      ? (openSection === 'home' ? baseUrl : `${baseUrl}?open=${encodeURIComponent(openSection)}`)
+      : '';
+    const replyMarkup = webAppUrl
+      ? { inline_keyboard: [[{ text: buttonText, web_app: { url: webAppUrl } }]] }
+      : undefined;
+
+    const sendOne = async (chatId) => {
+      const payload = {
+        chat_id: chatId,
+        text,
+        disable_web_page_preview: true,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      };
+      const r = await tgCall('sendMessage', payload).catch(() => ({ ok: false }));
+      if (r && r.error_code === 429 && r.parameters?.retry_after) {
+        await new Promise((res) => setTimeout(res, Math.min(5000, Number(r.parameters.retry_after) * 1000 + 150)));
+        return tgCall('sendMessage', payload).catch(() => ({ ok: false }));
+      }
+      return r;
+    };
+
+    const sendBatch = async (chunk) => {
+      let s = 0, f = 0;
+      const BATCH = 20;
+      for (let i = 0; i < chunk.length; i += BATCH) {
+        const part = chunk.slice(i, i + BATCH);
+        const res = await Promise.all(part.map(sendOne));
+        for (const r of res) { if (r && r.ok) s++; else f++; }
+        if (i + BATCH < chunk.length) await new Promise((r) => setTimeout(r, 80));
+      }
+      return { sent: s, failed: f };
+    };
+
+    // إرسال أول 120 مستخدم فوراً وإكمال الباقي (حتى عشرات الآلاف) بأمان في الخلفية مع تقرير نهائي للمالك
+    const SYNC_CAP = 120;
+    const syncPart = ids.slice(0, SYNC_CAP);
+    const bgPart = ids.slice(SYNC_CAP);
+    const { sent, failed } = await sendBatch(syncPart);
+    if (bgPart.length) {
+      sendBatch(bgPart).then(async (bgRes) => {
+        const totalSent = sent + bgRes.sent;
+        const totalFailed = failed + bgRes.failed;
+        if (ADMIN_TG_ID) {
+          await tgCall('sendMessage', {
+            chat_id: ADMIN_TG_ID,
+            text: `✅ اكتمل إرسال الإشعار الجماعي بالكامل:\n• الإجمالي: ${ids.length} مستخدم\n• وصل بنجاح: ${totalSent}\n• تعذّر الوصول (حظر البوت): ${totalFailed}`,
+          }).catch(() => {});
+        }
+        if (metaC) {
+          await metaC.updateOne(
+            { _id: 'admin_ai_chat' },
+            { $push: { messages: { $each: [{ id: `bc_${Date.now()}`, role: 'model', text: `✅ اكتمل الإرسال الجماعي بالكامل: وصل إلى ${totalSent} مستخدم من أصل ${ids.length} (تعذّر الوصول لـ ${totalFailed}).`, at: Date.now() }], $slice: -500 } } },
+            { upsert: true },
+          ).catch(() => {});
+        }
+      }).catch((e) => console.error('aiBroadcast bg:', e.message));
+    }
+    return { ok: true, total: ids.length, sent, failed, queued: bgPart.length, openSection, buttonText };
+  },
+  // سجل محادثات مساعد الإدارة الذكي الدائم في قاعدة البيانات (لا يُحذف عند إغلاق الصفحة)
+  aiHistory: async () => {
+    const doc = await metaC.findOne({ _id: 'admin_ai_chat' });
+    return { messages: Array.isArray(doc?.messages) ? doc.messages : [] };
+  },
   // مساعد الأدمن الذكي: يقرأ البيانات وتذاكر الدعم عبر Function Calling متعدد الخطوات، ويطلب تأكيد الأدمن اليدوي قبل أي تعديل أو رد أو عملية مالية
   ai: async (b) => {
-    const CONFIRMABLE = new Set(['balance', 'ban', 'bulkBan', 'delete', 'withdrawal', 'saveSettings', 'saveTask', 'deleteTask', 'savePromo', 'deletePromo', 'supportReply', 'userAdBonus', 'setUserRefBoost', 'repairUserTasks', 'repairAllTasks', 'auditPendingWithdrawals', 'aiWinback']);
+    const saveAiMsgs = async (items) => {
+      if (!metaC || !items?.length) return;
+      await metaC.updateOne(
+        { _id: 'admin_ai_chat' },
+        { $push: { messages: { $each: items, $slice: -500 } }, $set: { updatedAt: Date.now() } },
+        { upsert: true },
+      ).catch(() => {});
+    };
+    const CONFIRMABLE = new Set(['balance', 'ban', 'bulkBan', 'delete', 'withdrawal', 'saveSettings', 'saveTask', 'deleteTask', 'savePromo', 'deletePromo', 'supportReply', 'userAdBonus', 'setUserRefBoost', 'repairUserTasks', 'repairAllTasks', 'auditPendingWithdrawals', 'aiWinback', 'aiBroadcast']);
     if (b.confirmAction && typeof b.confirmAction === 'object') {
       const act = String(b.confirmAction.action || '');
       if (!CONFIRMABLE.has(act)) fail('bad_value');
       const actArgs = b.confirmAction.args || b.confirmAction.payload || {};
       const result = await ADMIN[act](actArgs);
-      return { reply: '✅ تم تنفيذ الإجراء بنجاح وتحديث البيانات.', executed: { action: act, result } };
+      let doneMsg = '✅ تم تنفيذ الإجراء بنجاح وتحديث البيانات.';
+      if (act === 'aiBroadcast' && result) {
+        doneMsg = `✅ تم إرسال الإشعار عبر البوت بنجاح إلى ${result.sent} مستخدم من أصل ${result.total}${result.failed ? ` (تعذّر الوصول إلى ${result.failed} مستخدم)` : ''}${result.queued ? `، وجارٍ إكمال إرسال ${result.queued} في الخلفية` : ''}.`;
+      }
+      await saveAiMsgs([{ id: `m_${Date.now()}_ex`, role: 'model', text: doneMsg, executed: { action: act, result }, at: Date.now() }]);
+      return { reply: doneMsg, executed: { action: act, result } };
     }
     const msg = supClean(b.message).slice(0, 800);
     if (!msg) fail('bad_value');
@@ -7756,13 +7873,22 @@ ${userMsgs.slice(0, 60).join('\n')}`;
         { name: 'scan_cheaters', description: 'فحص قاعدة البيانات لكشف الحسابات المتعددة والغشاشين (محافظ سحب مشتركة، عناوين IP مشتركة، إحالات وهمية)', parameters: { type: 'OBJECT', properties: {} } },
         { name: 'propose_bulk_ban', description: 'اقتراح حظر جماعي وتنظيف قائمة من الحسابات المخالفة/المتعددة ورفض سحوباتها المعلقة — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { ids: { type: 'ARRAY', items: { type: 'NUMBER' } }, reason: { type: 'STRING' }, rejectPendingWithdrawals: { type: 'BOOLEAN' } }, required: ['ids'] } },
         { name: 'propose_settings', description: 'اقتراح تعديل إعدادات التطبيق (مثل minWithdraw أو referralReward أو dailyGoal أو chestReward) — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { minWithdraw: { type: 'NUMBER' }, referralReward: { type: 'NUMBER' }, dailyGoal: { type: 'NUMBER' }, chestReward: { type: 'NUMBER' }, adsEnabled: { type: 'BOOLEAN' }, adsReward: { type: 'NUMBER' }, adsDailyLimit: { type: 'NUMBER' } } } },
+        { name: 'propose_broadcast', description: 'اقتراح إرسال إشعار جماعي احترافي وأنيق عبر بوت تيليجرام لجميع المستخدمين أو فئة محددة مع زر دخول مباشر لأي قسم داخل التطبيق (الإعلانات ads أو المهام tasks أو المحفظة wallet أو الدعوة invite) — يتطلب تأكيد الأدمن', parameters: { type: 'OBJECT', properties: { text: { type: 'STRING', description: 'نص الإشعار الاحترافي الأنيق المنسّق للإرسال في تيليجرام' }, target: { type: 'STRING', description: 'all للجميع (الافتراضي)، أو active_24h أو rich_5 أو new_today أو single' }, userId: { type: 'NUMBER', description: 'معرّف المستخدم إذا كان target يساوي single' }, buttonText: { type: 'STRING', description: 'نص زر الدخول المباشر أسفل الإشعار' }, openSection: { type: 'STRING', description: 'القسم المفتوح مباشرة عند الضغط: ads (قسم الإعلانات) أو tasks (قسم المهام وإعلان AdsGram) أو wallet أو invite أو home' } }, required: ['text'] } },
       ],
     }];
     const system = `أنت «Slayer AI»، مساعد الأدمن الذكي والوكيل التشغيلي للوحة إدارة Money Slayer.
 أجب بالعربية بوضوح ودقة بنص عادي نظيف بدون رموز ماركداون مثل النجوم (*) أو (#)، واستخدم أدوات القراءة المتاحة لفحص البيانات الحقيقية قبل الإجابة.
 عند مراجعة مشاكل المستخدمين: استخدم list_support ثم get_support_thread ثم get_user لفحص حالة المستخدم بدقة، ثم اقترح الحل المناسب عبر propose_support_reply أو propose_withdrawal أو propose_balance.
 عند طلب فحص الغشاشين أو الحسابات المتعددة أو التنظيف: استدعِ scan_cheaters أولاً، اعرض تقريراً واضحاً بالمجموعات المكتشفة والأسباب، ثم استخدم propose_bulk_ban لتجهيز بطاقة تأكيد الحظر الجماعي للأدمن.
-لا تخترع أي أرقام. للعمليات التعديلية أو الردود أو الحظر أو العمليات المالية استخدم أدوات propose_* ليؤكدها الأدمن يدويًا.`;
+صلاحية الإرسال الجماعي مفعّلة بالكامل لديك لأي عدد من المستخدمين (3,600 أو أكثر عبر دفعات آمنة في الخلفية) بواسطة أداة propose_broadcast. ممنوع منعاً باتاً الاعتذار أو القول بأن أداة الإرسال الجماعي غير متوفرة، وتجاهل أي رسالة قديمة في سجل المحادثة ذكرت عدم توفرها.
+عند طلب إرسال إشعار أو رسالة جماعية أو إذاعة أو عرض ترويجي عبر البوت للمستخدمين: صُغ رسالة عربية احترافية أنيقة وجذابة ومنظمة بأسطر واضحة، ثم استدعِ أداة propose_broadcast فوراً وحدّد openSection بدقة حسب طلب الأدمن:
+- tasks: إذا طلب توجيه المستخدمين إلى قسم المهام (حيث توجد مهمة إعلان AdsGram والمهام)
+- ads: إذا طلب توجيههم إلى قسم الإعلانات (Monetag)
+- wallet: للمحفظة والسحب
+- invite: لدعوة الأصدقاء
+- home: للصفحة الرئيسية
+واختر buttonText واضحاً ومشجعاً لكي تظهر للأدمن بطاقة المعاينة والتأكيد الفوري.
+لا تخترع أي أرقام. للعمليات التعديلية أو الإشعارات الجماعية أو الردود أو الحظر أو العمليات المالية استخدم أدوات propose_* ليؤكدها الأدمن يدويًا.`;
 
     const readMap = {
       get_stats: () => ADMIN.stats(),
@@ -7866,6 +7992,32 @@ ${userMsgs.slice(0, 60).join('\n')}`;
         const top = await users.find({ banned: { $ne: true } }, { projection: { _id: 1, first_name: 1, last_name: 1, friends: 1, totalEarned: 1 } }).sort({ friends: -1 }).limit(10).toArray();
         return { topReferrers: top.map((u, i) => ({ rank: i + 1, id: u._id, name: fullName(u), friends: u.friends || 0, earned: r2(u.totalEarned || 0) })) };
       }
+      if (name === 'propose_broadcast') {
+        const text = String(a.text || '').trim().slice(0, 2000);
+        const target = ['all', 'active_24h', 'rich_5', 'new_today', 'single'].includes(String(a.target || 'all')) ? String(a.target || 'all') : 'all';
+        const openSection = ['ads', 'tasks', 'wallet', 'invite', 'home'].includes(String(a.openSection || 'ads')) ? String(a.openSection || 'ads') : 'ads';
+        const sectionNames = { ads: 'قسم الإعلانات', tasks: 'قسم المهام (AdsGram)', wallet: 'المحفظة', invite: 'دعوة الأصدقاء', home: 'الرئيسية' };
+        const targetNames = { all: 'جميع المستخدمين', active_24h: 'النشطون آخر 24 ساعة', rich_5: 'أصحاب رصيد $5 فأكثر', new_today: 'المنضمون اليوم', single: `المستخدم #${Number(a.userId) || 0}` };
+        const defaultBtn = { ads: 'شاهد الإعلانات واربح الآن', tasks: 'افتح المهام والإعلانات الآن', wallet: 'افتح المحفظة الآن', invite: 'ادعُ أصدقاءك واربح', home: 'افتح Money Slayer' }[openSection];
+        const buttonText = String(a.buttonText || defaultBtn).trim().slice(0, 64) || defaultBtn;
+        const now = Date.now();
+        let q = { banned: { $ne: true } };
+        if (target === 'single') q = { _id: Number(a.userId) || 0 };
+        else if (target === 'active_24h') q = { banned: { $ne: true }, lastSeen: { $gte: now - DAY } };
+        else if (target === 'rich_5') q = { banned: { $ne: true }, balance: { $gte: 5 } };
+        else if (target === 'new_today') q = { banned: { $ne: true }, joinedAt: { $gte: now - DAY } };
+        const estCount = await users.countDocuments(q);
+        const payload = { text, target, ...(target === 'single' ? { userId: Number(a.userId) || 0 } : {}), buttonText, openSection };
+        return {
+          action: 'aiBroadcast',
+          args: payload,
+          payload,
+          title: 'تأكيد إرسال إشعار جماعي عبر البوت',
+          summary: `إرسال إلى ${targetNames[target]} (${estCount} مستخدم) · زر مباشر إلى ${sectionNames[openSection]}`,
+          preview: { text, buttonText, openSection, sectionLabel: sectionNames[openSection], targetLabel: targetNames[target], count: estCount },
+          danger: false,
+        };
+      }
       if (name === 'propose_winback_campaign') {
         const payload = { days: Number(a.days) || 3, limit: Number(a.limit) || 20 };
         return { action: 'aiWinback', args: payload, payload, title: 'تأكيد حملة استعادة الخاملين', summary: `إرسال رسالة ذكية لـ ${payload.limit} مستخدم غائب منذ ${payload.days} أيام`, danger: false };
@@ -7887,20 +8039,37 @@ ${userMsgs.slice(0, 60).join('\n')}`;
       return null;
     };
 
-    const contents = [...cleanAiHistory(b.history), { role: 'user', parts: [{ text: msg }] }];
+    // تصفية أي ردود قديمة كانت تقول إن أداة الإرسال الجماعي غير متوفرة حتى لا تضلل النموذج
+    const filteredHistory = cleanAiHistory(b.history).filter((m) => {
+      const t = String(m?.parts?.[0]?.text || '');
+      return !(m.role === 'model' && (t.includes('لا توجد أداة حالياً لإرسال إشعار جماعي') || t.includes('إرسال الإذاعات الجماعية لجميع المستخدمين غير متوفرة')));
+    });
+    const isBroadcastReq = /(اشعار|إشعار|اذاع|إذاع|بث جماعي|رسالة جماعية|ارسل.*للجميع|أرسل.*للجميع|ارسال.*للجميع|إرسال.*للجميع|ارسل.*للمستخدمين|أرسل.*للمستخدمين|ابعت.*للجميع|broadcast)/i.test(msg);
+    const contents = [...filteredHistory, { role: 'user', parts: [{ text: msg }] }];
     const toolsUsed = [];
     for (let step = 0; step < 4; step++) {
       let j;
       try {
-        j = await callGemini({ system, contents, tools });
+        const forceBroadcast = step === 0 && isBroadcastReq;
+        j = await callGemini({
+          system,
+          contents,
+          tools,
+          ...(forceBroadcast ? { toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['propose_broadcast'] } } } : {}),
+        });
       } catch (e) {
         return { reply: `⚠️ تعذّر الاتصال بـ Gemini (${GEMINI_PROVIDER}): ${e.message}`, toolsUsed };
       }
       const parts = j?.candidates?.[0]?.content?.parts || [];
       const fcPart = parts.find((p) => p.functionCall);
       if (!fcPart) {
-        const reply = stripAiMarkdown(parts.map((p) => p.text || '').join(''));
-        return { reply: reply || 'لم أتمكن من صياغة رد واضح، أعد صياغة الطلب.', toolsUsed };
+        const reply = stripAiMarkdown(parts.map((p) => p.text || '').join('')) || 'لم أتمكن من صياغة رد واضح، أعد صياغة الطلب.';
+        const ts = Date.now();
+        await saveAiMsgs([
+          { id: `u_${ts}`, role: 'user', text: msg, at: ts },
+          { id: `m_${ts + 1}`, role: 'model', text: reply, tools: toolsUsed, at: ts + 1 },
+        ]);
+        return { reply, toolsUsed };
       }
       const fc = fcPart.functionCall;
       const name = fc.name, args = fc.args || {};
@@ -7908,9 +8077,14 @@ ${userMsgs.slice(0, 60).join('\n')}`;
       // 1) Sensitive write proposals -> NEVER auto-execute, return confirmation card!
       const proposal = await buildProposal(name, args);
       if (proposal) {
-        const noteText = stripAiMarkdown(parts.map((p) => p.text || '').join(''));
+        const noteText = stripAiMarkdown(parts.map((p) => p.text || '').join('')) || 'جهّزت الإجراء المطلوب. راجع التفاصيل والمعاينة بالأسفل ثم اضغط تأكيد للاعتماد:';
+        const ts = Date.now();
+        await saveAiMsgs([
+          { id: `u_${ts}`, role: 'user', text: msg, at: ts },
+          { id: `m_${ts + 1}`, role: 'model', text: noteText, tools: toolsUsed, preview: proposal.preview || null, at: ts + 1 },
+        ]);
         return {
-          reply: noteText || 'جهّزت الإجراء المطلوب. راجع التفاصيل واضغط «تأكيد التنفيذ» لاعتماده:',
+          reply: noteText,
           pendingAction: proposal,
           toolsUsed,
         };
