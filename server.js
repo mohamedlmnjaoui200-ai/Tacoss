@@ -925,6 +925,18 @@ function createAdminCore(deps) {
         return computeInterstitialOverview();
       }
 
+      case 'adsgramTask.overview': {
+        requirePerm(actor, 'settings.view');
+        return computeAdsgramTaskOverview();
+      }
+
+      case 'adsgramTask.save': {
+        requirePerm(actor, 'settings.manage');
+        const { before, after } = await saveAdsgramTask(b.settings);
+        await logAudit(actor, { action: 'ads.save.adsgramTask', targetType: 'settings', targetId: 'adsgramTask', before, after, ip });
+        return computeAdsgramTaskOverview();
+      }
+
       /* ═══ 6. الإعدادات العامة ووضع الصيانة ═══ */
       case 'ads.overview': {
         requirePerm(actor, 'settings.view');
@@ -1979,6 +1991,8 @@ const DEFAULT_CONFIG = {
   // ads (Monetag Rewarded Popup + Direct Link + Adsgram): تُدار من لوحة الأدمن، والافتراضي zoneId=12092133
   ads: { enabled: true, reward: ADS_REWARD, dailyLimit: ADS_DAILY_LIMIT, duration: ADS_DURATION, cooldown: ADS_COOLDOWN, zoneId: MONETAG_ZONE_ID, directLink: '', blockId: '' },
   adsgram: { enabled: true, reward: 0.02, dailyLimit: 20, cooldown: 30, blockId: '67496' },
+  // مهمة AdsGram (Task): اشتراك/فتح تطبيق مقابل مكافأة صغيرة، وإعداداتها وإحصاءاتها منفصلة عن Reward وInterstitial
+  adsgramTask: { enabled: true, blockId: 'task-67941', reward: 0.1, dailyLimit: 10, cooldownSec: 60 },
   // الإعلان المنبثق (AdsGram Interstitial): بلا أي مكافأة، وإعداداته وإحصاءاته منفصلة تمامًا عن إعلان المكافأة
   interstitial: { interstitialEnabled: true, interstitialBlockId: 'int-67740', interstitialDailyLimit: 10, interstitialCooldownSec: 180, interstitialFirstDelaySec: 5 },
   // crash: لعبة الصاروخ التجريبية — enabled = إظهار زر اللعبة · startBalance = الرصيد التجريبي الابتدائي · minBet/maxBet = حدود الرهان · waitSec = الانتظار بين الجولات (ثانية) · rtp = نسبة العائد للاعب %
@@ -2010,6 +2024,7 @@ const SEED_TASKS = [
 
 /* ───────────── أدوات ───────────── */
 const r2 = (n) => Math.round(n * 100) / 100;
+const r4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000; // دقة 4 خانات حتى تبقى أي مكافأة صغيرة قابلة للضبط من الأدمن دون أن تضيع بالتقريب
 const dayKey = (ts = Date.now()) => { const d = new Date(ts); return `d${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
 const fullName = (u) => [u.first_name, u.last_name].filter(Boolean).join(' ') || '—';
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
@@ -2175,7 +2190,7 @@ let cfgCache = { at: 0, v: null };
 async function RAW() {
   if (cfgCache.v && Date.now() - cfgCache.at < 2000) return cfgCache.v;
   const d = (await settingsC.findOne({ _id: 'main' })) || {}; delete d._id; delete d.cpa;
-  const v = { ...DEFAULT_CONFIG, ...d, ads: { ...DEFAULT_CONFIG.ads, ...(d.ads || {}) }, adsgram: { ...DEFAULT_CONFIG.adsgram, ...(d.adsgram || {}) }, interstitial: { ...DEFAULT_CONFIG.interstitial, ...(d.interstitial || {}) }, crash: { ...DEFAULT_CONFIG.crash, ...(d.crash || {}) }, treasure: { ...DEFAULT_CONFIG.treasure, ...(d.treasure || {}) } };
+  const v = { ...DEFAULT_CONFIG, ...d, ads: { ...DEFAULT_CONFIG.ads, ...(d.ads || {}) }, adsgram: { ...DEFAULT_CONFIG.adsgram, ...(d.adsgram || {}) }, interstitial: { ...DEFAULT_CONFIG.interstitial, ...(d.interstitial || {}) }, adsgramTask: { ...DEFAULT_CONFIG.adsgramTask, ...(d.adsgramTask || {}) }, crash: { ...DEFAULT_CONFIG.crash, ...(d.crash || {}) }, treasure: { ...DEFAULT_CONFIG.treasure, ...(d.treasure || {}) } };
   cfgCache = { at: Date.now(), v };
   return v;
 }
@@ -2255,11 +2270,64 @@ async function saveInterstitial(inp) {
   cfgCache = { at: 0, v: null };
   return { before: cur, after: next };
 }
-const CFG = async () => { const c = await RAW(); return { ...c, ads: adsOf(c.ads), adsgram: adsgramOf(c.adsgram), interstitial: interstitialOf(c.interstitial), aiAuto: aiAutoOf(c.aiAuto), methods: (c.methods || []).filter((m) => m.enabled !== false) }; };
+/* ───────────── مهمة AdsGram (Task) ───────────── */
+const ADSGRAM_TASK_BLOCK_RE = /^task-[0-9]{1,20}$/;
+const adsgramTaskOf = (x) => {
+  const d = DEFAULT_CONFIG.adsgramTask;
+  const num = (v, def, min, max, dec = 0) => {
+    const n = Number(v);
+    if (v === null || v === undefined || v === '' || !Number.isFinite(n)) return def;
+    const clamped = Math.min(max, Math.max(min, n));
+    return dec ? Math.round(clamped * 10 ** dec) / 10 ** dec : Math.round(clamped);
+  };
+  return {
+    enabled: typeof x?.enabled === 'boolean' ? x.enabled : d.enabled,
+    blockId: ADSGRAM_TASK_BLOCK_RE.test(String(x?.blockId || '').trim()) ? String(x.blockId).trim() : d.blockId,
+    reward: num(x?.reward, d.reward, 0, 100, 4),
+    dailyLimit: num(x?.dailyLimit, d.dailyLimit, 1, 1000),
+    cooldownSec: num(x?.cooldownSec, d.cooldownSec, 0, 86400),
+  };
+};
+/** تحقق صارم من إعدادات مهمة AdsGram القادمة من الأدمن: لا مفاتيح غريبة، وblockId بصيغة task-أرقام فقط */
+function sanitizeAdsgramTask(inp, cur) {
+  if (!inp || typeof inp !== 'object' || Array.isArray(inp)) fail('bad_value');
+  const allowed = ['enabled', 'blockId', 'reward', 'dailyLimit', 'cooldownSec'];
+  for (const k of Object.keys(inp)) if (!allowed.includes(k)) fail('bad_value');
+  const base = adsgramTaskOf(cur);
+  const out = { ...base };
+  if (inp.enabled !== undefined) {
+    if (typeof inp.enabled !== 'boolean') fail('bad_value');
+    out.enabled = inp.enabled;
+  }
+  if (inp.blockId !== undefined) {
+    const v = String(inp.blockId || '').trim();
+    if (!ADSGRAM_TASK_BLOCK_RE.test(v)) fail('bad_value');
+    out.blockId = v;
+  }
+  const num = (v, min, max, dec = 0) => {
+    if (v === null || v === '' || typeof v === 'boolean' || !Number.isFinite(Number(v))) fail('bad_value');
+    const n = Number(v);
+    if (n < min || n > max) fail('bad_value');
+    if (!dec && !Number.isInteger(n)) fail('bad_value');
+    return dec ? Math.round(n * 10 ** dec) / 10 ** dec : n;
+  };
+  if (inp.reward !== undefined) out.reward = num(inp.reward, 0, 100, 4);
+  if (inp.dailyLimit !== undefined) out.dailyLimit = num(inp.dailyLimit, 1, 1000);
+  if (inp.cooldownSec !== undefined) out.cooldownSec = num(inp.cooldownSec, 0, 86400);
+  return out;
+}
+async function saveAdsgramTask(inp) {
+  const cur = adsgramTaskOf((await RAW()).adsgramTask);
+  const next = sanitizeAdsgramTask(inp, cur);
+  await settingsC.updateOne({ _id: 'main' }, { $set: { adsgramTask: next } }, { upsert: true });
+  cfgCache = { at: 0, v: null };
+  return { before: cur, after: next };
+}
+const CFG = async () => { const c = await RAW(); return { ...c, ads: adsOf(c.ads), adsgram: adsgramOf(c.adsgram), interstitial: interstitialOf(c.interstitial), adsgramTask: adsgramTaskOf(c.adsgramTask), aiAuto: aiAutoOf(c.aiAuto), methods: (c.methods || []).filter((m) => m.enabled !== false) }; };
 
 const mkUser = (id, o = {}) => ({
   id, first_name: '', last_name: '', username: '', photo_url: '', balance: 0, totalEarned: 0, referralEarnings: 0, completed: 0, streak: 0,
-  lastCheckin: 0, lastSpin: 0, lastAd: 0, adStart: 0, adDays: {}, adBonusDays: {}, adsEarned: 0, lastAdsgramAt: 0, adsgramDays: {}, adsgramEarned: 0, lastInterstitialAt: 0, interstitialDays: {}, taskState: {}, taskDays: {}, chestDay: '', milestones: [],
+  lastCheckin: 0, lastSpin: 0, lastAd: 0, adStart: 0, adDays: {}, adBonusDays: {}, adsEarned: 0, lastAdsgramAt: 0, adsgramDays: {}, adsgramEarned: 0, lastAdsgramTaskAt: 0, adsgramTaskDays: {}, adsgramTaskEarned: 0, lastInterstitialAt: 0, interstitialDays: {}, taskState: {}, taskDays: {}, chestDay: '', milestones: [],
   joinedAt: Date.now(), onboarded: true, history: [], withdrawals: [], invitedBy: 0, pendingRef: 0, refBonus: 0, banned: false, banReason: '', usedPromos: [], lastWithdrawAt: 0, ...o,
 });
 const getUser = (id) => users.findOne({ _id: Number(id) });
@@ -2270,7 +2338,7 @@ const adLimitOf = (u, adsCfg, day) => (Number(adsCfg?.dailyLimit) || ADS_DAILY_L
 
 /* ── تحديثات ذرّية (pipeline). المفتاح ذو النقطة مسموح: 'taskState.t1' ── */
 const lit = (v) => ({ $literal: v });
-const rnd = (field, amt) => ({ $round: [{ $add: [{ $ifNull: [field, 0] }, amt] }, 2] });
+const rnd = (field, amt) => ({ $round: [{ $add: [{ $ifNull: [field, 0] }, amt] }, 4] }); // 4 خانات حتى لا تضيع مكافآت أصغر من سنت
 function stageFor({ amount = 0, earn = true, tx, set, expr, inc }) {
   const s = {};
   for (const [k, v] of Object.entries(set || {})) s[k] = lit(v);
@@ -2298,7 +2366,7 @@ async function profileOf(u) {
   const claimedToday = u.lastCheckin && now - u.lastCheckin < DAY;
   const friends = await users.countDocuments({ invitedBy: u.id });
   return {
-    balance: r2(u.balance), adsTotal: adsTotalOf(u), totalEarned: r2(u.totalEarned), completedTasks: u.completed, friends, referralEarnings: r2(u.referralEarnings),
+    balance: r4(u.balance), adsTotal: adsTotalOf(u), totalEarned: r4(u.totalEarned), completedTasks: u.completed, friends, referralEarnings: r2(u.referralEarnings),
     referralCode: `ref_${u.id}`, streak: curStreak(u), nextCheckinAt: claimedToday ? u.lastCheckin + DAY : 0, joinedAt: u.joinedAt,
     daily: dailyOf(u, c),
     milestonesClaimed: u.milestones || [], history: (u.history || []).slice(0, 60), withdrawals: (u.withdrawals || []).slice(0, 20),
@@ -2316,6 +2384,22 @@ async function profileOf(u) {
         remaining: Math.max(0, ag.dailyLimit - agDone),
         cooldown: ag.cooldown,
         nextAt: agNext,
+      };
+    })(),
+    adsgramTask: (() => {
+      const t = c.adsgramTask;
+      const done = Number((u.adsgramTaskDays || {})[day] || 0);
+      const nextAt = u.lastAdsgramTaskAt && now < u.lastAdsgramTaskAt + t.cooldownSec * 1000 ? u.lastAdsgramTaskAt + t.cooldownSec * 1000 : 0;
+      return {
+        enabled: t.enabled !== false,
+        blockId: t.blockId,
+        reward: t.reward,
+        done,
+        limit: t.dailyLimit,
+        remaining: Math.max(0, t.dailyLimit - done),
+        cooldown: t.cooldownSec,
+        cooldownSec: t.cooldownSec,
+        nextAt,
       };
     })(),
     refBoost: (u.refBoost && Number(u.refBoost.remaining) > 0) ? { rate: r2(u.refBoost.rate), remaining: Number(u.refBoost.remaining), total: Number(u.refBoost.total || u.refBoost.remaining), grantedAt: u.refBoost.grantedAt || 0 } : null,
@@ -2525,7 +2609,7 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => { const ic = (await CFG()).interstitial; return { ok: true, build: 'interstitial-v3', interstitial: { enabled: ic.interstitialEnabled, blockId: ic.interstitialBlockId, dailyLimit: ic.interstitialDailyLimit, cooldownSec: ic.interstitialCooldownSec }, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } }; }));
+app.get('/health', wrap(async () => { const cfgH = await CFG(); const ic = cfgH.interstitial; const tc = cfgH.adsgramTask; return { ok: true, build: 'adsgram-task-v4', interstitial: { enabled: ic.interstitialEnabled, blockId: ic.interstitialBlockId, dailyLimit: ic.interstitialDailyLimit, cooldownSec: ic.interstitialCooldownSec }, adsgramTask: { enabled: tc.enabled, blockId: tc.blockId, dailyLimit: tc.dailyLimit, cooldownSec: tc.cooldownSec }, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } }; }));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
@@ -3587,6 +3671,123 @@ U.post('/adsgram/claim', limiter('adsgramclaim', 30, 60000, (r) => r.u.id), wrap
   const fresh = (await getUser(req.u.id)) || nu;
   return { profile: await profileOf(fresh), reward: agRw };
 }));
+
+// POST /api/adsgram-task/claim — مكافأة إكمال مهمة AdsGram (حدث reward من مكوّن <adsgram-task>) بشكل ذرّي
+U.post('/adsgram-task/claim', limiter('adsgramtaskclaim', 30, 60000, (r) => r.u.id), wrap(async (req) => {
+  const u = (await getUser(req.u.id)) || req.u;
+  const tc = (await CFG()).adsgramTask;
+  const now = Date.now();
+  const day = dayKey(now);
+  const dayPath = `adsgramTaskDays.${day}`;
+  const limit = Math.max(1, Number(tc.dailyLimit) || 10);
+  const cooldownMs = Math.max(0, Number(tc.cooldownSec) || 0) * 1000;
+
+  if (!tc.enabled) fail('adsgram_task_disabled', 403);
+  if (Number((u.adsgramTaskDays || {})[day] || 0) >= limit) fail('adsgram_task_limit', 409);
+  if (u.lastAdsgramTaskAt && cooldownMs > 0 && now < u.lastAdsgramTaskAt + cooldownMs) {
+    fail('adsgram_task_wait', 429, { wait: Math.ceil((u.lastAdsgramTaskAt + cooldownMs - now) / 1000) });
+  }
+
+  const rw = r4(tc.reward);
+  const filter = {
+    _id: u.id,
+    banned: { $ne: true },
+    [dayPath]: { $not: { $gte: limit } },
+  };
+  if (cooldownMs > 0) filter.lastAdsgramTaskAt = { $not: { $gt: now - cooldownMs } };
+
+  // تحديث ذرّي واحد: العداد اليومي + آخر مطالبة + الرصيد (بدقة 4 خانات) + السجل — يُنفَّذ مرة واحدة لكل إكمال صالح
+  const nu = await users.findOneAndUpdate(filter, [{
+    $set: {
+      lastAdsgramTaskAt: now,
+      [dayPath]: { $add: [{ $ifNull: [`$${dayPath}`, 0] }, 1] },
+      balance: { $round: [{ $add: [{ $ifNull: ['$balance', 0] }, rw] }, 4] },
+      totalEarned: { $round: [{ $add: [{ $ifNull: ['$totalEarned', 0] }, rw] }, 4] },
+      adsgramTaskEarned: { $round: [{ $add: [{ $ifNull: ['$adsgramTaskEarned', 0] }, rw] }, 4] },
+      history: { $slice: [{ $concatArrays: [[lit({ type: 'gift', amount: rw, at: now, ref: 'مكافأة إكمال مهمة', network: 'adsgram-task' })], { $ifNull: ['$history', []] }] }, 500] },
+    },
+  }], { returnDocument: 'after' });
+
+  if (!nu) {
+    const cur = (await getUser(u.id)) || {};
+    if (Number((cur.adsgramTaskDays || {})[day] || 0) >= limit) fail('adsgram_task_limit', 409);
+    if (cur.lastAdsgramTaskAt && cooldownMs > 0 && now < cur.lastAdsgramTaskAt + cooldownMs) {
+      fail('adsgram_task_wait', 429, { wait: Math.ceil((cur.lastAdsgramTaskAt + cooldownMs - now) / 1000) });
+    }
+    fail('adsgram_task_wait', 409);
+  }
+
+  if (adImps) {
+    await adImps.insertOne({
+      uid: u.id,
+      userName: fullName(u),
+      username: u.username || '',
+      network: 'adsgram-task',
+      provider: 'adsgram-task',
+      eventType: 'claim',
+      amount: rw,
+      blockId: tc.blockId,
+      day,
+      at: now,
+    }).catch(() => {});
+  }
+
+  logUserActivity(req.u.id, {
+    type: 'adsgram_task_claim',
+    title: 'أكمل مهمة من المهمات الخاصة وحصل على مكافأة',
+    detail: `مهمات خاصة (${tc.blockId})`,
+    amount: rw,
+    screen: 'tasks',
+    at: now,
+  }).catch(() => {});
+
+  const fresh = (await getUser(req.u.id)) || nu;
+  const profile = await profileOf(fresh);
+  return { profile, reward: rw, adsgramTask: profile.adsgramTask };
+}));
+
+/** إحصاءات مهمة AdsGram منفصلة تمامًا عن Reward وInterstitial وMonetag */
+async function computeAdsgramTaskOverview() {
+  const c = await CFG(), now = Date.now();
+  const zero = { totalCompletions: 0, todayCompletions: 0, uniqueUsers: 0, todayUniqueUsers: 0, totalPaid: 0, todayPaid: 0, recent: [], daily: [] };
+  if (!adImps) return { settings: c.adsgramTask, stats: zero };
+  const days = Array.from({ length: 14 }, (_, i) => dayKey(now - i * 86400000));
+  const match = { network: 'adsgram-task', eventType: 'claim' };
+  const perUser = (m) => adImps.aggregate([{ $match: m }, { $group: { _id: '$uid' } }, { $count: 'n' }], { allowDiskUse: true }).toArray();
+  const paidSum = (m) => adImps.aggregate([{ $match: m }, { $group: { _id: null, paid: { $sum: '$amount' } } }], { allowDiskUse: true }).toArray();
+  try {
+    const [total, today, unique, todayUnique, paid, paidToday, recent, daily] = await Promise.all([
+      adImps.countDocuments(match),
+      adImps.countDocuments({ ...match, day: days[0] }),
+      perUser(match),
+      perUser({ ...match, day: days[0] }),
+      paidSum(match),
+      paidSum({ ...match, day: days[0] }),
+      adImps.find(match).sort({ at: -1 }).limit(50).toArray(),
+      adImps.aggregate([
+        { $match: { ...match, day: { $in: days } } },
+        { $group: { _id: { day: '$day', uid: '$uid' }, n: { $sum: 1 }, paid: { $sum: '$amount' } } },
+        { $group: { _id: '$_id.day', completions: { $sum: '$n' }, users: { $sum: 1 }, paid: { $sum: '$paid' } } },
+      ], { allowDiskUse: true }).toArray(),
+    ]);
+    const byDay = new Map(daily.map((d) => [d._id, d]));
+    return {
+      settings: c.adsgramTask,
+      stats: {
+        totalCompletions: total,
+        todayCompletions: today,
+        uniqueUsers: unique[0]?.n || 0,
+        todayUniqueUsers: todayUnique[0]?.n || 0,
+        totalPaid: r4(paid[0]?.paid || 0),
+        todayPaid: r4(paidToday[0]?.paid || 0),
+        recent: recent.map((d) => ({ uid: d.uid, userName: d.userName || `#${d.uid}`, username: d.username || '', amount: r4(d.amount), blockId: d.blockId || c.adsgramTask.blockId, at: d.at })),
+        daily: days.map((k) => ({ day: `${k.slice(1, 5)}-${k.slice(5, 7)}-${k.slice(7)}`, completions: byDay.get(k)?.completions || 0, uniqueUsers: byDay.get(k)?.users || 0, paid: r4(byDay.get(k)?.paid || 0) })),
+      },
+    };
+  } catch {
+    return { settings: c.adsgramTask, stats: zero };
+  }
+}
 
 /* ═══════════════ الإعلان المنبثق: الحالة وتسجيل الظهور (لا يلمس الرصيد إطلاقًا) ═══════════════ */
 function interstitialState(u, cfg, now = Date.now()) {
@@ -7382,6 +7583,8 @@ const ADMIN = {
   adsOverview: async () => computeAdsOverview(),
   interstitialOverview: async () => computeInterstitialOverview(),
   saveInterstitial: async (b) => { await saveInterstitial(b?.settings); return computeInterstitialOverview(); },
+  adsgramTaskOverview: async () => computeAdsgramTaskOverview(),
+  saveAdsgramTask: async (b) => { await saveAdsgramTask(b?.settings); return computeAdsgramTaskOverview(); },
   saveAdsNetwork: async (b) => {
     const net = String(b?.network || '').trim().toLowerCase();
     if (!['adsgram', 'monetag'].includes(net)) fail('bad_value');
@@ -7405,6 +7608,7 @@ const ADMIN = {
     if (s.ads !== undefined) s.ads = sanitizeAds(s.ads, cur.ads); // أرقام آمنة فقط (مكافأة/مؤقت/مدة/حد يومي)
     if (s.adsgram !== undefined) s.adsgram = sanitizeAdsgram(s.adsgram, cur.adsgram);
     if (s.interstitial !== undefined) s.interstitial = sanitizeInterstitial(s.interstitial, cur.interstitial);
+    if (s.adsgramTask !== undefined) s.adsgramTask = sanitizeAdsgramTask(s.adsgramTask, cur.adsgramTask);
     if (s.crash !== undefined) s.crash = sanitizeCrash(s.crash, cur.crash); // قواعد لعبة الصاروخ ضمن حدود آمنة
     if (s.treasure !== undefined) s.treasure = sanitizeTreasure(s.treasure, cur.treasure); // قواعد لعبة الكنز
     if (s.withdrawAdsRequired !== undefined) {
@@ -8483,7 +8687,7 @@ app.post('/admin/api/action', limiter('webadminapi', 90, 60000), wrap(async (req
 app.use('/api', U);
 
 /* ───────────── 404 + معالج الأخطاء (HTTP مناسب + {code,message}) ───────────── */
-const MSG = { not_joined: 'لم يتم التحقق من تنفيذ المهمة', ads_pending: 'لم تكتمل مدة الإعلان بعد', ads_wait: 'انتظر قبل الإعلان التالي', adsgram_disabled: 'إعلانات AdsGram متوقفة مؤقتًا حاليًا', adsgram_limit: 'بلغت الحد اليومي لمشاهدة إعلانات AdsGram', adsgram_wait: 'انتظر انتهاء المدة الفاصلة قبل الإعلان التالي', not_telegram: 'افتح التطبيق من داخل تيليجرام', bad_session: 'جلسة غير صالحة', expired: 'انتهت الجلسة', banned: 'الحساب محظور', not_found: 'غير موجود', contest_not_met: 'لم تكتمل شروط المسابقة بعد', rate_limited: 'طلبات كثيرة، حاول لاحقًا' };
+const MSG = { not_joined: 'لم يتم التحقق من تنفيذ المهمة', ads_pending: 'لم تكتمل مدة الإعلان بعد', ads_wait: 'انتظر قبل الإعلان التالي', adsgram_disabled: 'إعلانات AdsGram متوقفة مؤقتًا حاليًا', adsgram_limit: 'بلغت الحد اليومي لمشاهدة إعلانات AdsGram', adsgram_wait: 'انتظر انتهاء المدة الفاصلة قبل الإعلان التالي', adsgram_task_disabled: 'المهمات الخاصة متوقفة مؤقتًا حاليًا', adsgram_task_limit: 'بلغت الحد اليومي للمهمات الخاصة', adsgram_task_wait: 'انتظر انتهاء المدة الفاصلة قبل المهمة التالية', not_telegram: 'افتح التطبيق من داخل تيليجرام', bad_session: 'جلسة غير صالحة', expired: 'انتهت الجلسة', banned: 'الحساب محظور', not_found: 'غير موجود', contest_not_met: 'لم تكتمل شروط المسابقة بعد', rate_limited: 'طلبات كثيرة، حاول لاحقًا' };
 app.use((req, res) => res.status(404).json({ success: false, code: 'not_found', message: 'المسار غير موجود' }));
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   if (err instanceof AppError) return res.status(err.status).json({ success: false, code: err.code, message: MSG[err.code] || err.code, ...err.extra });
