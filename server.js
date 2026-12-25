@@ -1980,7 +1980,7 @@ const DEFAULT_CONFIG = {
   ads: { enabled: true, reward: ADS_REWARD, dailyLimit: ADS_DAILY_LIMIT, duration: ADS_DURATION, cooldown: ADS_COOLDOWN, zoneId: MONETAG_ZONE_ID, directLink: '', blockId: '' },
   adsgram: { enabled: true, reward: 0.02, dailyLimit: 20, cooldown: 30, blockId: '67496' },
   // الإعلان المنبثق (AdsGram Interstitial): بلا أي مكافأة، وإعداداته وإحصاءاته منفصلة تمامًا عن إعلان المكافأة
-  interstitial: { interstitialEnabled: true, interstitialBlockId: 'int-67740', interstitialDailyLimit: 10, interstitialCooldownSec: 180, interstitialFirstDelaySec: 30 },
+  interstitial: { interstitialEnabled: true, interstitialBlockId: 'int-67740', interstitialDailyLimit: 10, interstitialCooldownSec: 180, interstitialFirstDelaySec: 5 },
   // crash: لعبة الصاروخ التجريبية — enabled = إظهار زر اللعبة · startBalance = الرصيد التجريبي الابتدائي · minBet/maxBet = حدود الرهان · waitSec = الانتظار بين الجولات (ثانية) · rtp = نسبة العائد للاعب %
   //        الحد الأقصى للمضاعف ثابت 22× (CRASH_CAP) · الرهان من 0.3 إلى 1000 · rtp=88 يعني ميزة معلنة للمنصة 12% على كل الرهانات
   crash: { enabled: true, startBalance: 1000, minBet: 0.3, maxBet: 1000, waitSec: 5, rtp: 88 },
@@ -2525,7 +2525,7 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => { const ic = (await CFG()).interstitial; return { ok: true, build: 'interstitial-v2', interstitial: { enabled: ic.interstitialEnabled, blockId: ic.interstitialBlockId, dailyLimit: ic.interstitialDailyLimit, cooldownSec: ic.interstitialCooldownSec }, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } }; }));
+app.get('/health', wrap(async () => { const ic = (await CFG()).interstitial; return { ok: true, build: 'interstitial-v3', interstitial: { enabled: ic.interstitialEnabled, blockId: ic.interstitialBlockId, dailyLimit: ic.interstitialDailyLimit, cooldownSec: ic.interstitialCooldownSec }, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } }; }));
 app.get('/api/config', wrap(async () => ({ config: await CFG() })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
