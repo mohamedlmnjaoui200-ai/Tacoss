@@ -1929,7 +1929,7 @@ const DEV_MODE = process.env.DEV_MODE === '1';
 const DEMO_TOOLS = process.env.ADMIN_DEMO_TOOLS === '1';
 const PUBLIC_URL = (process.env.PUBLIC_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '')).replace(/\/+$/, '');
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || derive('webhook').slice(0, 48);
-const APP_URL = 'https://astonishing-daifuku-735a96.netlify.app/';
+const APP_URL = 'https://eloquent-basbousa-5ff296.netlify.app/';
 // (اختياري) معرّف تيليجرام الرقمي للأدمن: يصله إشعار من البوت عند وصول رسالة دعم جديدة. الرد يكون من لوحة الإدارة ← تبويب «الدعم»
 const ADMIN_TG_ID = process.env.ADMIN_TG_ID || '6669520092';
 const GEMINI_API_KEYS_POOL = [...new Set([
@@ -1963,7 +1963,7 @@ const WITHDRAW_MIN_DEFAULT = envNum('MIN_WITHDRAW', 50, 0.01, 100000);
 const WITHDRAW_ADS_THRESHOLD_DEFAULT = envNum('WITHDRAW_ADS_THRESHOLD', 50, 0, 100000);
 const WITHDRAW_ADS_REQUIRED_DEFAULT = Math.round(envNum('WITHDRAW_ADS_REQUIRED', 3000, 0, 1000000));
 // روابط رسالة الترحيب (/start) — يمكن تغييرها من متغيرات البيئة دون تعديل الكود
-const FRONTEND_URL = 'https://astonishing-daifuku-735a96.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
+const FRONTEND_URL = 'https://eloquent-basbousa-5ff296.netlify.app/'; // رابط التطبيق (زر «اربح الان»)
 const WEBAPP_URL = FRONTEND_URL;
 const CHANNEL_URL = process.env.CHANNEL_URL || 'https://t.me/moneyslayerchannel';  // رابط القناة
 const GROUP_URL = process.env.GROUP_URL || 'https://t.me/moneyslayergroup';        // رابط المجموعة
