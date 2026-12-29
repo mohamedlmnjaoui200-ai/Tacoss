@@ -4,7 +4,7 @@
    ويصلح للتشغيل كخادم دائم أو كدالة serverless (يصدّر app).
 
    التشغيل:
-     npm i express mongodb
+     npm ci
      ضع الإعدادات في ملف .env بجانب هذا الملف (أو كمتغيرات بيئة في الاستضافة) ثم:  node server.js
 
    المطلوب فقط (4 متغيرات): MONGODB_URI · BOT_TOKEN · ADMIN_USER · ADMIN_PASS
@@ -77,7 +77,7 @@
    - لا تجلب الحقول الثقيلة (السجل وأحداث الإعلانات...) فتبقى سريعة
    - ترتيب «الأكثر دعوة» بدون $lookup، فيعمل على أي إصدار MongoDB */
 async function listUsersSorted(users, { flt, sort, skip, limit }) {
-  const projection = { history: 0, adEvents: 0, activityLog: 0, timeDays: 0, taskState: 0, taskDays: 0, withdrawals: 0, ips: 0 };
+  const projection = { receiptState: 0, history: 0, adEvents: 0, activityLog: 0, timeDays: 0, taskState: 0, taskDays: 0, withdrawals: 0, ips: 0 };
   const countRefs = async (match) => new Map((await users.aggregate([
     { $match: match }, { $group: { _id: '$invitedBy', n: { $sum: 1 } } },
   ]).toArray()).map((x) => [x._id, x.n]));
@@ -117,6 +117,7 @@ try {
 
 const express = require('express');
 const { MongoClient } = require('mongodb');
+const { activityStages, createReceipts, deliveryOf } = require('./receipts');
 /* ═══════════════ الوحدات المدمجة: adminCore + adminBot + adminWeb.html ═══════════════ */
 const __ADMIN_CORE_MOD = (() => {
   const module = { exports: {} };
@@ -651,6 +652,7 @@ function createAdminCore(deps) {
         const x = await getUser(uid);
         if (!x) fail('not_found', 404);
         await users.deleteOne({ _id: uid });
+        await getCollections().receiptJobs.deleteMany({ uid, joinedAt: x.joinedAt });
         await users.updateMany({ invitedBy: uid }, { $set: { invitedBy: 0 } });
         await logAudit(actor, {
           action: 'users.delete',
@@ -2048,7 +2050,19 @@ const fail = (code, status = 400, extra = {}) => { throw new AppError(code, stat
    كل تعديل على الرصيد يتم بتحديث ذرّي واحد (pipeline update) مع شرط في الفلتر،
    فلا يمكن لطلبين متزامنين خصم نفس الرصيد مرتين أو استلام نفس المكافأة مرتين. */
 let users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, aiChatsC, aiCacheC, aiPushC, squadsC, adminUsersC, adminAuditC;
-let interViews;
+let interViews, receipts, receiptJobs;
+async function receiptPortrait(uid) {
+  const photos = await tgCall('getUserProfilePhotos', { user_id: uid, limit: 1 });
+  const thumb = photos.result?.photos?.[0]?.find(p => p.width <= 360 && p.height <= 360 && !(p.file_size > 512000));
+  if (!thumb?.file_id) return null;
+  const encoded = await downloadTelegramFileBase64(thumb.file_id, 512000);
+  return encoded ? Buffer.from(encoded, 'base64') : null;
+}
+
+async function receiptStages(event) {
+  return receipts && event ? activityStages(event, await CFG()) : [];
+}
+
 
 async function seedTasks() {
   const first = await metaC.updateOne({ _id: 'seeded' }, { $setOnInsert: { at: Date.now() } }, { upsert: true });
@@ -2087,6 +2101,14 @@ async function connect() {
   await tasksC.deleteMany({ $or: [{ type: 'cpa' }, { check: 'cpa' }] });
   await seedTasks();
   await adminCore.ensureIndexes();
+  receiptJobs = db.collection('activityReceipts');
+  if (BOT_TOKEN && !DEV_MODE && process.env.RECEIPTS_ENABLED !== '0') {
+    const { renderReceipt } = await import('./receipt-template/receipt.mjs');
+    const queue = createReceipts({ db, token: BOT_TOKEN, render: renderReceipt, getPortrait: receiptPortrait });
+    await queue.init();
+    receipts = queue;
+    queue.start();
+  }
   await ensureWebhook().catch((e) => console.error('setWebhook:', e.message));
   return client;
 }
@@ -2351,7 +2373,15 @@ function stageFor({ amount = 0, earn = true, tx, set, expr, inc }) {
   if (tx) s.history = { $slice: [{ $concatArrays: [[lit(tx)], { $ifNull: ['$history', []] }] }, 500] };
   return [{ $set: s }];
 }
-const mutate = (filter, o) => users.findOneAndUpdate(filter, stageFor(o), { returnDocument: 'after' });
+// Attach each receipt event to the original successful update, never to
+// a page visit, an analytics log, a provider callback or an HTTP response.
+async function mutate(filter, o) {
+  const tx = o.tx;
+  const kind = o.activity || (['task','checkin','gift','withdraw'].includes(tx?.type) ? tx.type : null);
+  const event = kind && { kind, amount: tx?.amount ?? null, title: kind === 'task' ? tx.ref : undefined };
+  const stages = [...stageFor(o), ...await receiptStages(event)];
+  return users.findOneAndUpdate(filter, stages, { returnDocument: 'after' });
+}
 /** يضيف/يخصم رصيدًا ويسجّل العملية في السجل — يعيد المستند الجديد أو null إذا لم يطابق الفلتر */
 const credit = (filter, type, amount, extra = {}, o = {}) => {
   const a = r2(amount);
@@ -2366,6 +2396,7 @@ async function profileOf(u) {
   const claimedToday = u.lastCheckin && now - u.lastCheckin < DAY;
   const friends = await users.countDocuments({ invitedBy: u.id });
   return {
+    activityReceipts: { delivery: deliveryOf(u) },
     balance: r4(u.balance), adsTotal: adsTotalOf(u), totalEarned: r4(u.totalEarned), completedTasks: u.completed, friends, referralEarnings: r2(u.referralEarnings),
     referralCode: `ref_${u.id}`, streak: curStreak(u), nextCheckinAt: claimedToday ? u.lastCheckin + DAY : 0, joinedAt: u.joinedAt,
     daily: dailyOf(u, c),
@@ -2450,7 +2481,8 @@ async function applyReferral(u, refId, c) {
     await users.updateOne({ _id: u.id }, { $set: { refBonus: rw } }).catch(() => {});
   }
   try {
-    if (rw > 0) await credit({ _id: inviter.id }, 'referral', rw, { ref: u.first_name || 'صديق', ...(boosted ? { boosted: true } : {}) }, { expr: { referralEarnings: rnd('$referralEarnings', rw) } });
+    if (rw > 0) await credit({ _id: inviter.id }, 'referral', rw, { ref: u.first_name || 'صديق', ...(boosted ? { boosted: true } : {}) }, { activity: 'referral', expr: { referralEarnings: rnd('$referralEarnings', rw) } });
+    else if (receipts) await users.updateOne({ _id: inviter.id }, await receiptStages({ kind: 'referral' }));
   } catch (e) { // تراجع عن الربط والتعزيز كي لا يُحسب صديق بلا مكافأة
     await users.updateOne({ _id: u.id }, { $set: { invitedBy: 0, refBonus: 0 } }).catch(() => {});
     if (boosted) await users.updateOne({ _id: inviter.id }, { $inc: { 'refBoost.remaining': 1 } }).catch(() => {});
@@ -2467,6 +2499,8 @@ async function applyReferral(u, refId, c) {
 async function registerUser(tgUser, startParam, { fromBot = false } = {}) {
   const id = Number(tgUser.id), c = await CFG();
   const set = { last_name: String(tgUser.last_name || '').slice(0, 64), username: String(tgUser.username || '').slice(0, 64), lastSeen: Date.now() };
+  if (tgUser.language_code) set.language_code = String(tgUser.language_code).slice(0, 16);
+  set.is_premium = tgUser.is_premium === true;
   if (tgUser.first_name) set.first_name = String(tgUser.first_name).slice(0, 64);
   if (tgUser.photo_url) set.photo_url = String(tgUser.photo_url).slice(0, 300);
   const welcome = c.welcomeBonus > 0 ? r2(c.welcomeBonus) : 0;
@@ -2520,10 +2554,10 @@ function verifyInitData(raw) {
   const calc = crypto.createHmac('sha256', secret).update(dcs).digest('hex');
   if (!safeEq(calc, hash)) fail('bad_session', 401);
   const authDate = Number(params.get('auth_date')) || 0;
-  if (!authDate || Date.now() / 1000 - authDate > INIT_MAX_AGE) fail('expired', 401);
+  if (!Number.isSafeInteger(authDate) || authDate > Date.now() / 1000 + 60 || Date.now() / 1000 - authDate > INIT_MAX_AGE) fail('expired', 401);
   let user; try { user = JSON.parse(params.get('user') || ''); } catch { user = null; }
   if (!user || !user.id) fail('bad_session', 401);
-  return { user, start_param: params.get('start_param') || '' };
+  return { user, signedAt: Math.min(Date.now(), authDate * 1000), start_param: params.get('start_param') || '' };
 }
 
 /** وسيط المستخدم: يتحقق من initData في كل طلب، ينشئ الحساب أول مرة (ذرّيًا)، ويرفض المحظور */
@@ -2546,6 +2580,11 @@ async function auth(req, res, next) {
     }
     const { u } = await registerUser(tg.user, req.query.start_param || tg.start_param);
     if (u.banned) fail('banned', 403);
+    if (receipts && tg.user.allows_write_to_pm === true && u.receiptDelivery !== 'ready' &&
+        tg.signedAt > (u.receiptPermissionAt || 0)) {
+      await receipts.permission(id, 'ready', tg.signedAt);
+      u.receiptDelivery = 'ready';
+    }
     const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim().replace(/^::ffff:/, '').slice(0, 64);
     const ua = String(req.headers['user-agent'] || '').slice(0, 120);
     if (ip && (u.lastIp !== ip || u.lastUa !== ua)) {
@@ -2609,8 +2648,8 @@ app.use('/api', (req, res, next) => (req.path === '/crash/state' ? next() : glob
 const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).then((out) => { if (out !== undefined && !res.headersSent) res.json(out); }).catch(next);
 
 /* ═══════════════ عام ═══════════════ */
-app.get('/health', wrap(async () => { const cfgH = await CFG(); const ic = cfgH.interstitial; const tc = cfgH.adsgramTask; return { ok: true, build: 'adsgram-task-v4', interstitial: { enabled: ic.interstitialEnabled, blockId: ic.interstitialBlockId, dailyLimit: ic.interstitialDailyLimit, cooldownSec: ic.interstitialCooldownSec }, adsgramTask: { enabled: tc.enabled, blockId: tc.blockId, dailyLimit: tc.dailyLimit, cooldownSec: tc.cooldownSec }, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } }; }));
-app.get('/api/config', wrap(async () => ({ config: await CFG() })));
+app.get('/health', wrap(async () => { const cfgH = await CFG(); const ic = cfgH.interstitial; const tc = cfgH.adsgramTask; return { ok: true, build: 'activity-receipts-v1', activityReceipts: { enabled: !!receipts }, interstitial: { enabled: ic.interstitialEnabled, blockId: ic.interstitialBlockId, dailyLimit: ic.interstitialDailyLimit, cooldownSec: ic.interstitialCooldownSec }, adsgramTask: { enabled: tc.enabled, blockId: tc.blockId, dailyLimit: tc.dailyLimit, cooldownSec: tc.cooldownSec }, users: await users.estimatedDocumentCount(), ai: { configured: !!GEMINI_API_KEY, keysCount: GEMINI_API_KEYS_POOL.length, provider: GEMINI_PROVIDER, model: GEMINI_MODEL, lastError: lastAiError, telemetry: getPublicAiTelemetry() } }; }));
+app.get('/api/config', wrap(async () => ({ config: { ...await CFG(), activityReceipts: { enabled: !!receipts } } })));
 
 /* ═══════════════ webhook البوت (احتساب إحالة /start ref_<id>) ═══════════════
    خارج /api عمدًا حتى لا يخضع لحدّ المعدّل العام (كل الطلبات من خوادم تيليجرام). */
@@ -2622,7 +2661,7 @@ const tgCall = async (method, body) => {
 /** يسجّل webhook البوت ويعيد النتيجة + حالته عند تيليجرام (آخر خطأ وعدد الرسائل المعلّقة) */
 async function setupWebhook(base) {
   const url = `${base}/telegram/webhook`;
-  const r = await tgCall('setWebhook', { url, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query'] }).catch((e) => ({ ok: false, description: e.message }));
+  const r = await tgCall('setWebhook', { url, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query', 'my_chat_member'] }).catch((e) => ({ ok: false, description: e.message }));
   await configureBotUi();
   const i = await tgCall('getWebhookInfo').catch(() => null);
   return { success: !!r.ok, webhook_url: url, telegram: r, info: i && i.result ? { url: i.result.url, pending: i.result.pending_update_count, last_error: i.result.last_error_message || null } : null };
@@ -2647,10 +2686,10 @@ async function configureBotUi() {
 
 async function ensureWebhook() { // يُسجَّل مرة واحدة فقط ما لم يتغير الرابط أو السر
   if (!BOT_TOKEN || !PUBLIC_URL || !WEBHOOK_SECRET) return;
-  const sig = crypto.createHash('sha256').update(`${PUBLIC_URL}|${WEBHOOK_SECRET}|${FRONTEND_URL}|v5_bot_withdraw_menu`).digest('hex');
+  const sig = crypto.createHash('sha256').update(`${PUBLIC_URL}|${WEBHOOK_SECRET}|${FRONTEND_URL}|v6_activity_receipts`).digest('hex');
   const m = await metaC.findOne({ _id: 'webhook' });
   if (m && m.sig === sig) return;
-  const j = await tgCall('setWebhook', { url: `${PUBLIC_URL}/telegram/webhook`, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query'] });
+  const j = await tgCall('setWebhook', { url: `${PUBLIC_URL}/telegram/webhook`, secret_token: WEBHOOK_SECRET, allowed_updates: ['message', 'inline_query', 'callback_query', 'my_chat_member'] });
   await configureBotUi();
   console.log(j.ok ? '✅ تم تسجيل webhook البوت وأزرار القائمة' : `⚠️  فشل تسجيل webhook: ${j.description}`);
   if (j.ok) await metaC.updateOne({ _id: 'webhook' }, { $set: { sig } }, { upsert: true });
@@ -3010,6 +3049,14 @@ ${refLink}`,
 }
 
 async function handleUpdate(up) {
+  const change = up?.my_chat_member;
+  if (change?.chat?.type === 'private' && receipts) {
+    const status = change.new_chat_member?.status;
+    if (['kicked', 'left', 'member'].includes(status)) {
+      await receipts.permission(change.chat.id, status === 'member' ? 'ready' : 'blocked');
+    }
+    return;
+  }
   if (up && up.callback_query) {
     const cb = up.callback_query;
     const cbData = String(cb.data || '');
@@ -3061,6 +3108,10 @@ async function handleUpdate(up) {
     return handleGroupTriviaMessage(m).catch((e) => console.error('[group-trivia]', e?.message));
   }
   if (m.chat.type !== 'private') return;
+  if (receipts && m.chat.id === m.from.id && (m.write_access_allowed || /^\/start\b/i.test(m.text || ''))) {
+    await receipts.permission(m.from.id, 'ready');
+    if (m.write_access_allowed) return;
+  }
   const txt = String(m.text || m.caption || '').trim();
   if (await adminBot.handleMessage(m)) return;
   const botCfg = await CFG().catch(() => DEFAULT_CONFIG);
@@ -3070,7 +3121,10 @@ async function handleUpdate(up) {
   const t = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(txt);
   if (t) {
     // 1. تسجيل الحساب وحفظ المُحيل (pendingRef) فوراً قبل فحص الاشتراك حتى لا تضيع الإحالة
-    try { await registerUser(m.from, t[1], { fromBot: true }); } catch (e) { console.error('start-register:', e.message); }
+    try {
+      const { created } = await registerUser(m.from, t[1], { fromBot: true });
+      if (created && receipts && m.chat.id === m.from.id) await receipts.permission(m.from.id, 'ready');
+    } catch (e) { console.error('start-register:', e.message); }
     // 2. فحص الاشتراك الإجباري في القناة الرسمية
     const sub = await checkForceSub(m.from.id, { force: true });
     if (!sub.ok) {
@@ -3385,7 +3439,7 @@ U.post('/chest', wrap(async (req) => {
   const u = req.u, p = dailyOf(u, await CFG());
   if (p.claimed) fail('task_done', 409);
   if (p.done < p.goal) fail('task_pending', 409);
-  const nu = await credit({ _id: u.id, chestDay: { $ne: dayKey() } }, 'gift', p.reward, { ref: 'صندوق المهام' }, { set: { chestDay: dayKey() } });
+  const nu = await credit({ _id: u.id, chestDay: { $ne: dayKey() } }, 'gift', p.reward, { ref: 'صندوق المهام' }, { activity: 'chest', set: { chestDay: dayKey() } });
   if (!nu) fail('task_done', 409);
   // إرسال إشعار فتح صندوق المهام اليومي إلى المستخدم في محادثة البوت
   if (BOT_TOKEN) {
@@ -3446,7 +3500,7 @@ U.post('/referrals/milestone', wrap(async (req) => {
   if ((u.milestones || []).includes(m.friends)) fail('task_done', 409);
   if ((await users.countDocuments({ invitedBy: u.id })) < m.friends) fail('task_pending', 409);
   const nu = await credit({ _id: u.id, milestones: { $ne: m.friends } }, 'referral', m.bonus, { ref: `جائزة ${m.friends} أصدقاء` },
-    { expr: { milestones: { $concatArrays: [{ $ifNull: ['$milestones', []] }, [m.friends]] } } });
+    { activity: 'milestone', expr: { milestones: { $concatArrays: [{ $ifNull: ['$milestones', []] }, [m.friends]] } } });
   if (!nu) fail('task_done', 409);
   return { profile: await profileOf(nu), reward: m.bonus };
 }));
@@ -3468,7 +3522,7 @@ U.post('/promo/redeem', limiter('promo', 10, 60000, (r) => r.u.id), wrap(async (
   if (!claimed.modifiedCount) fail('promo_limit', 409);
   // 2) منح المكافأة مرة واحدة فقط لكل مستخدم
   const nu = await credit({ _id: u.id, usedPromos: { $ne: code } }, 'gift', p.reward, { ref: `كود برومو ${code}` },
-    { expr: { usedPromos: { $concatArrays: [{ $ifNull: ['$usedPromos', []] }, [code]] } } });
+    { activity: 'promo', expr: { usedPromos: { $concatArrays: [{ $ifNull: ['$usedPromos', []] }, [code]] } } });
   if (!nu) { // طلب مكرر متزامن: تراجع عن الحجز
     await promos.updateOne({ _id: code }, { $inc: { uses: -1 }, $pull: { usedBy: { id: u.id } } });
     fail('promo_used', 409);
@@ -3569,7 +3623,7 @@ U.post('/ads/claim', limiter('adsclaim', 30, 60000, (r) => r.u.id), wrap(async (
   const nu = await credit(
     { _id: u.id, banned: { $ne: true }, adStart: u.adStart, [ap]: { $not: { $gte: limit } }, lastAd: { $not: { $gt: now - a.cooldown * 1000 } } },
     'gift', adRw, { ref: hhMult > 1 ? `${AD_REF} (×${hhMult})` : AD_REF },
-    { set: { lastAd: now, adStart: 0 }, inc: { [ap]: 1 }, expr: { adsEarned: rnd('$adsEarned', adRw) } },
+    { activity: 'ad', set: { lastAd: now, adStart: 0 }, inc: { [ap]: 1 }, expr: { adsEarned: rnd('$adsEarned', adRw) } },
   );
   if (!nu) {
     const cur = (await getUser(u.id)) || {};
@@ -3629,7 +3683,7 @@ U.post('/adsgram/claim', limiter('adsgramclaim', 30, 60000, (r) => r.u.id), wrap
     agRw,
     { ref: 'مكافأة إعلان AdsGram', network: 'adsgram' },
     {
-      set: { lastAdsgramAt: now },
+      activity: 'ad', set: { lastAdsgramAt: now },
       inc: { [agPath]: 1 },
       expr: { adsgramEarned: rnd('$adsgramEarned', agRw) },
     },
@@ -3706,7 +3760,7 @@ U.post('/adsgram-task/claim', limiter('adsgramtaskclaim', 30, 60000, (r) => r.u.
       adsgramTaskEarned: { $round: [{ $add: [{ $ifNull: ['$adsgramTaskEarned', 0] }, rw] }, 4] },
       history: { $slice: [{ $concatArrays: [[lit({ type: 'gift', amount: rw, at: now, ref: 'مكافأة إكمال مهمة', network: 'adsgram-task' })], { $ifNull: ['$history', []] }] }, 500] },
     },
-  }], { returnDocument: 'after' });
+  }, ...await receiptStages({ kind: 'adsgram_task', amount: rw })], { returnDocument: 'after' });
 
   if (!nu) {
     const cur = (await getUser(u.id)) || {};
@@ -4012,7 +4066,7 @@ U.get('/contest', limiter('contest', 30, 60000, (r) => r.u.id), wrap(async (req)
 U.post('/contest/verify', limiter('contestv', 10, 60000, (r) => r.u.id), wrap(async (req) => {
   const u = (await getUser(req.u.id)) || req.u;
   if (!contestMet(await contestCounts(u))) fail('contest_not_met', 409);
-  await users.updateOne({ _id: u.id, 'contest.verifiedAt': { $exists: false } }, { $set: { 'contest.verifiedAt': Date.now() } });
+  await mutate({ _id: u.id, 'contest.verifiedAt': { $exists: false } }, { activity: 'contest', set: { 'contest.verifiedAt': Date.now() } });
   return { verified: true, contest: await contestOf(await getUser(u.id)) };
 }));
 
@@ -4255,7 +4309,7 @@ async function crashPay(b, mult) {
   const win = r2(b.amount * mult);
   const claim = await crashBets.findOneAndUpdate({ _id: b._id, status: 'active' }, { $set: { status: 'cashed', mult, win } });
   if (!claim) return null;
-  try { await credit({ _id: b.uid }, 'crash_win', win, { ref: `ربح الصاروخ ${mult.toFixed(2)}x` }, { earn: false }); }
+  try { await credit({ _id: b.uid }, 'crash_win', win, { ref: `ربح الصاروخ ${mult.toFixed(2)}x` }, { activity: 'crash_win', earn: false }); }
   catch (e) { await crashBets.updateOne({ _id: b._id }, { $set: { status: 'active' }, $unset: { mult: '', win: '' } }).catch(() => {}); throw e; }
   return win;
 }
@@ -4411,10 +4465,9 @@ const miningAdsOf = (u) => Math.max(0, Number((u?.adDays || {})[dayKey()] || 0))
 
 async function settleMiningIfReady(uid) {
   const now = Date.now();
-  const prev = await users.findOneAndUpdate(
+  const prev = await users.findOne(
     { _id: Number(uid), 'mining.active': true, 'mining.endsAt': { $lte: now } },
-    { $set: { 'mining.active': false, 'mining.lastCompletedAt': now, 'mining.storyDone': false, 'mining.shareDone': false } },
-    { returnDocument: 'before' },
+    { projection: { mining: 1 } },
   );
   if (!prev || !prev.mining || !prev.mining.active) return null;
   const principal = r2(Number(prev.mining.principal) || 0);
@@ -4425,19 +4478,23 @@ async function settleMiningIfReady(uid) {
       { type: 'mining_profit', amount: profit, ref: `أرباح التعدين (+2% على $${principal.toFixed(2)})`, at: now },
       { type: 'mining_return', amount: principal, ref: 'إعادة أصل مبلغ التعدين (24 ساعة)', at: now },
     ];
-    await users.updateOne(
-      { _id: Number(uid) },
+    const settled = await users.updateOne(
+      { _id: Number(uid), 'mining.active': true, 'mining.endsAt': prev.mining.endsAt },
       [
         {
           $set: {
+            'mining.active': false, 'mining.lastCompletedAt': now,
+            'mining.storyDone': false, 'mining.shareDone': false,
             balance: rnd('$balance', totalReturn),
             totalEarned: rnd('$totalEarned', profit),
             miningProfitEarned: rnd('$miningProfitEarned', profit),
             history: { $slice: [{ $concatArrays: [entries, { $ifNull: ['$history', []] }] }, 250] },
           },
         },
+        ...await receiptStages({ kind: 'mining_profit', amount: profit }),
       ],
     );
+    if (!settled.modifiedCount) return null;
     logUserActivity(uid, { type: 'mining', title: 'اكتمال دورة التعدين (24 ساعة)', detail: `إعادة $${principal.toFixed(2)} + ربح $${profit.toFixed(2)}`, amount: profit, at: now }).catch(() => {});
   }
   return { principal, profit, totalReturn };
@@ -4533,6 +4590,7 @@ U.post('/mining/start', limiter('miningstart', 15, 60000, (req) => req.u.id), wr
           history: { $slice: [{ $concatArrays: [[holdEntry], { $ifNull: ['$history', []] }] }, 250] },
         },
       },
+      ...await receiptStages({ kind: 'mining_hold', amount: -principal }),
     ],
     { returnDocument: 'after' },
   );
@@ -4649,7 +4707,7 @@ async function treasurePay(g) {
   if (!claim) return null;
   const k = claim.picked.length, mult = treasureMult(claim.rtp, k), win = floor2(claim.bet * mult);
   await treasureC.updateOne({ _id: claim._id }, { $set: { mult, win } });
-  try { await credit({ _id: claim.uid }, 'treasure_win', win, { ref: `ربح الكنز ${mult.toFixed(2)}x` }, { earn: false }); }
+  try { await credit({ _id: claim.uid }, 'treasure_win', win, { ref: `ربح الكنز ${mult.toFixed(2)}x` }, { activity: 'treasure_win', earn: false }); }
   catch (e) { await treasureC.updateOne({ _id: claim._id }, { $set: { status: 'active', act: 1 }, $unset: { mult: '', win: '', doneAt: '' } }).catch(() => {}); throw e; }
   return { win, mult, picked: claim.picked, bomb: claim.bomb };
 }
@@ -5690,6 +5748,7 @@ async function logAiChat(u, userMsg, aiReply, meta = null) {
   if (!aiChatsC || !u?.id) return;
   const now = Date.now();
   const userEntry = { id: `u_${now}_${Math.random().toString(36).slice(2, 6)}`, from: 'user', text: String(userMsg || '').slice(0, 1000), at: now };
+  if (meta?.voiceId) userEntry.voiceId = meta.voiceId;
   if (meta?.userImage && typeof meta.userImage === 'string' && meta.userImage.startsWith('data:image/') && meta.userImage.length <= 1200000) {
     userEntry.image = meta.userImage;
   }
@@ -5843,6 +5902,7 @@ U.get('/ai/history', wrap(async (req) => {
     text: m.text,
     at: m.at,
     ...(m.image ? { _imgUrl: m.image } : {}),
+    ...(m.voiceId ? { voiceId: m.voiceId } : {}),
     ...(m.promoCode ? { promoCode: m.promoCode } : {}),
     ...(m.copyable ? { copyable: m.copyable } : {}),
     ...(m.guide ? { guide: m.guide } : {}),
@@ -5954,6 +6014,14 @@ const AI_AUDIO_MIMES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/m
    Proactive Coach · Feedback · Fraud Radar · Insights · Live Knowledge
    ════════════════════════════════════════════════════════════════════ */
 const AI_DEDUP_MAP = new Map();
+function cacheChatResponse(key, res) {
+  if (AI_DEDUP_MAP.size >= 500) AI_DEDUP_MAP.delete(AI_DEDUP_MAP.keys().next().value);
+  AI_DEDUP_MAP.set(key, { at: Date.now(), res });
+}
+setInterval(() => {
+  const cutoff = Date.now() - 4000;
+  for (const [key, value] of AI_DEDUP_MAP) if (value.at < cutoff) AI_DEDUP_MAP.delete(key);
+}, 10000).unref();
 const AI_IMAGE_HASHES = new Map();
 const AI_QUOTA_DAY = new Map();
 
@@ -6122,24 +6190,36 @@ U.post('/ai/feedback', wrap(async (req) => {
 }));
 
 U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (req) => {
+  const answer = await answerChat(req);
+  return req.chatTranscript ? { ...answer, transcript: req.chatTranscript } : answer;
+}));
+
+async function answerChat(req) {
   const rawAudio = req.body?.audio;
   const audioData = typeof rawAudio?.data === 'string' ? rawAudio.data.trim() : '';
   const rawMime = String(rawAudio?.mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
   const audioMime = AI_AUDIO_MIMES.has(rawMime) ? (rawMime === 'audio/x-m4a' || rawMime === 'audio/m4a' ? 'audio/mp4' : rawMime) : 'audio/webm';
-  const audioDur = Math.max(1, Math.min(35, Math.round(Number(rawAudio?.duration) || 1)));
+  const audioDur = Math.max(1, Math.min(30, Math.round(Number(rawAudio?.duration) || 1)));
+  const voiceId = typeof rawAudio?.voiceId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(rawAudio.voiceId) ? rawAudio.voiceId : '';
   const hasAudio = audioData.length > 80;
-  if (hasAudio && audioData.length > 1400000) fail('bad_value', 'الرسالة الصوتية طويلة جدًا، يرجى تسجيل 30 ثانية كحد أقصى.');
+  if (rawAudio && (!hasAudio || !AI_AUDIO_MIMES.has(rawMime))) fail('bad_value', 400, { message: 'تعذّرت قراءة المقطع الصوتي. أعد التسجيل.' });
+  if (hasAudio && audioData.length > 1400000) fail('bad_value', 400, { message: 'الرسالة الصوتية طويلة جدًا، يرجى تسجيل 30 ثانية كحد أقصى.' });
   const vis = processVisionEvidence(req.u.id, req.body?.image);
-  if (vis.blocked && vis.reason === 'size') fail('bad_value', vis.reply);
+  if (vis.blocked && vis.reason === 'size') fail('bad_value', 400, { message: vis.reply });
   const imgData = vis.imgData || '';
   const imgMime = vis.imgMime || 'image/jpeg';
   const hasImage = !!vis.hasImage;
   const userImage = hasImage && imgData ? `data:${imgMime};base64,${imgData}` : '';
-  const logHelp = (uObj, uMsg, aRep, meta = null) => logAiChat(uObj, uMsg, aRep, userImage ? { ...(meta || {}), userImage } : meta);
-  const rawMsg = supClean(req.body?.message).slice(0, 600);
+  const logHelp = (uObj, uMsg, aRep, meta = null) => logAiChat(uObj, uMsg, aRep, {
+    ...meta, ...(userImage ? { userImage } : {}), ...(hasAudio && voiceId ? { voiceId } : {}),
+  });
+  const rawMsg = supClean(req.body?.message).slice(0, 1000);
   let msg = rawMsg || (hasAudio ? `🎤 رسالة صوتية (${audioDur} ث)` : (hasImage ? '🖼️ لقطة شاشة مرفقة للفحص' : ''));
   if (!msg) fail('bad_value');
-  const dedupKey = `${req.u.id}:${rawMsg || (hasImage ? 'img' : 'aud')}`;
+  // Equal captions and durations do not imply equal attachments.
+  const mediaKey = hasAudio || hasImage
+    ? crypto.createHash('sha256').update(audioData).update('|').update(imgData).digest('hex') : '';
+  const dedupKey = [req.u.id, mediaKey, voiceId, rawMsg].join(':');
   const lastHit = AI_DEDUP_MAP.get(dedupKey);
   if (lastHit && Date.now() - lastHit.at < 4000) return lastHit.res;
 
@@ -6164,14 +6244,14 @@ U.post('/ai/help', limiter('aihelp', 15, 60000, (req) => req.u.id), wrap(async (
       AI_TELEMETRY.cacheHits++;
       await logHelp(req.u, msg, cached.reply);
       const out = { ...cached, poweredBy: 'cache' };
-      AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
+      cacheChatResponse(dedupKey, out);
       return out;
     }
     const dbCached = await getPersistentAiCache(rawMsg);
     if (dbCached) {
       await logHelp(req.u, msg, dbCached);
       const out = { reply: dbCached, poweredBy: 'db_cache' };
-      AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
+      cacheChatResponse(dedupKey, out);
       return out;
     }
   }
@@ -6363,10 +6443,11 @@ ${retrieveRagKnowledge(rawMsg, c.aiKnowledge)}` : ''}`;
     if (!userParts.length) userParts.push({ text: msg });
     const contents = [...compressAiHistory(req.body?.history), { role: 'user', parts: userParts }];
     const [j, voiceTranscript] = await Promise.all([
-      callGemini({ system, contents, tools: userTools }),
+      callGemini({ system, contents, tools: userTools, hasAudio, hasImage }),
       hasAudio ? transcribeVoiceForLog(audioMime, audioData) : Promise.resolve(''),
     ]);
     if (hasAudio && voiceTranscript) {
+      req.chatTranscript = voiceTranscript;
       msg = `🎤 رسالة صوتية (${audioDur} ث): «${voiceTranscript}»`;
       updateUserAiMemory(req.u, voiceTranscript);
     }
@@ -6470,10 +6551,9 @@ ${retrieveRagKnowledge(rawMsg, c.aiKnowledge)}` : ''}`;
         await logHelp(req.u, msg, rep);
         return { reply: rep, poweredBy: 'gemini', refBoost: fresh.refBoost };
       }
-      const gate = await users.findOneAndUpdate(
+      const gate = await mutate(
         { _id: req.u.id, lastAiRefBoostAt: { $not: { $gt: now - DAY } } },
-        { $set: { lastAiRefBoostAt: now, refBoost: { rate: boostRate, remaining: boostUses, total: boostUses, grantedAt: now } } },
-        { returnDocument: 'after' },
+        { activity: 'ref_boost', set: { lastAiRefBoostAt: now, refBoost: { rate: boostRate, remaining: boostUses, total: boostUses, grantedAt: now } } },
       );
       if (!gate) {
         const cur = (await getUser(req.u.id)) || req.u;
@@ -6509,10 +6589,9 @@ ${retrieveRagKnowledge(rawMsg, c.aiKnowledge)}` : ''}`;
         return { reply: rep, poweredBy: 'gemini' };
       }
       const grant = Math.min(reqAmt, remaining);
-      const upd = await users.findOneAndUpdate(
+      const upd = await mutate(
         { _id: req.u.id, $expr: { $lte: [{ $add: [{ $ifNull: [`$${bp}`, 0] }, grant] }, AI_AD_BONUS_CAP] } },
-        { $inc: { [bp]: grant } },
-        { returnDocument: 'after' },
+        { activity: 'ads_boost', inc: { [bp]: grant } },
       );
       if (!upd) {
         const cur = (await getUser(req.u.id)) || req.u;
@@ -6624,7 +6703,7 @@ ${quest.tasksTarget > 0 ? `• إكمال ${quest.tasksTarget} مهمة جديد
         const paid = await credit(
           { _id: req.u.id, 'dailyQuest.day': day, 'dailyQuest.claimed': false },
           'gift', dq.reward, { ref: 'مكافأة تحدي اليوم الذكي' },
-          { set: { 'dailyQuest.claimed': true, 'dailyQuest.claimedAt': now } },
+          { activity: 'quest', set: { 'dailyQuest.claimed': true, 'dailyQuest.claimedAt': now } },
         );
         if (paid) {
           const rep = `🎉 مبروك! تم التحقق من إتمام «تحدي اليوم الذكي» بنجاح وأُضيفت مكافأة +$${dq.reward} إلى رصيدك الآن.`;
@@ -6696,10 +6775,9 @@ ${dq.tasksTarget > 0 ? `• المهام: ${Math.min(tasksProg, dq.tasksTarget)}
       const mult = r2(aiCfg.happyHourMult || 1.25);
       const mins = Math.max(5, Math.round(Number(aiCfg.happyHourMins) || 15));
       const hh = { mult, expiresAt: now + mins * 60000 };
-      const gate = await users.findOneAndUpdate(
+      const gate = await mutate(
         { _id: req.u.id, lastHappyHourAt: { $not: { $gt: now - DAY } } },
-        { $set: { lastHappyHourAt: now, happyHour: hh } },
-        { returnDocument: 'after' },
+        { activity: 'happy_hour', set: { lastHappyHourAt: now, happyHour: hh } },
       );
       if (!gate) {
         const cur = (await getUser(req.u.id)) || req.u;
@@ -6900,15 +6978,15 @@ ${sum}
     const actions = buildSmartActions(`${msg} ${finalRep}`);
     const suggestions = pickAiSuggestions(finalRep, rawMsg, p, c);
     const out = { reply: finalRep, poweredBy: 'gemini', suggestions, ...(copyable ? { copyable } : {}), ...(guide ? { guide } : {}), ...(actions.length ? { actions } : {}) };
-    AI_DEDUP_MAP.set(dedupKey, { at: Date.now(), res: out });
+    cacheChatResponse(dedupKey, req.chatTranscript ? { ...out, transcript: req.chatTranscript } : out);
     return out;
   } catch (e) {
     console.error('ai/help:', e.message);
-    const fb = localUserAiFallback(msg, c, p);
+    const fb = hasAudio ? 'تعذّر فهم التسجيل الآن. أعد المحاولة أو اكتب سؤالك.' : localUserAiFallback(msg, c, p);
     await logHelp(req.u, msg, fb);
     return { reply: fb, poweredBy: 'local' };
   }
-}));
+}
 
 // #13 — Streaming SSE Endpoint لتجربة كتابة فورية متدفقة داخل Mini App
 U.post('/ai/help/stream', limiter('aihelp', 15, 60000, (req) => req.u.id), async (req, res) => {
@@ -6917,7 +6995,7 @@ U.post('/ai/help/stream', limiter('aihelp', 15, 60000, (req) => req.u.id), async
   res.setHeader('Connection', 'keep-alive');
   const sendEvent = (obj) => { try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch {} };
   try {
-    const rawMsg = supClean(req.body?.message).slice(0, 600);
+    const rawMsg = supClean(req.body?.message).slice(0, 1000);
     if (!rawMsg) { sendEvent({ done: true, reply: 'اكتب سؤالك وسأساعدك فورًا.' }); return res.end(); }
     const [c, p] = await Promise.all([CFG(), profileOf(req.u)]);
     const dna = updateUserDna(req.u, rawMsg, p);
@@ -6968,7 +7046,7 @@ U.post('/ai/flash-claim', limiter('flashclaim', 10, 60000, (req) => req.u.id), w
   const paid = await credit(
     { _id: req.u.id, 'flashMission.id': fm.id, 'flashMission.claimed': false },
     'gift', fm.reward, { ref: 'مكافأة التحدي الخاطف (Slayer AI)' },
-    { set: { 'flashMission.claimed': true, 'flashMission.claimedAt': now } },
+    { activity: 'flash', set: { 'flashMission.claimed': true, 'flashMission.claimedAt': now } },
   );
   if (!paid) fail('task_done', 409);
   AI_TELEMETRY.flashMissionsClaimed++;
@@ -6994,7 +7072,7 @@ U.post('/ai/mystery/open', limiter('mystery', 8, 60000, (req) => req.u.id), wrap
     const paid = await credit(
       { _id: req.u.id, [`mysteryBoxDays.${day}`]: st.openedToday === 0 ? { $exists: false } : st.openedToday },
       'gift', amt, { ref: 'صندوق الغموض الذكي 2.5D' },
-      { set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, lastMysteryPrize: prize } },
+      { activity: 'mystery', set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, lastMysteryPrize: prize } },
     );
     if (!paid) fail('task_done', 409);
     await appendEpisodicMemory(req.u.id, `فتح صندوق الغموض وربح $${amt}`);
@@ -7003,10 +7081,9 @@ U.post('/ai/mystery/open', limiter('mystery', 8, 60000, (req) => req.u.id), wrap
   if (roll < 0.85) {
     const hh = { mult: 1.35, expiresAt: now + 15 * 60000 };
     prize = { type: 'happy_hour', mult: 1.35, mins: 15, label: '⚡ مضاعف أرباح ×1.35 لمدة 15 دقيقة', rarity: 'epic', day, at: now };
-    const upd = await users.findOneAndUpdate(
+    const upd = await mutate(
       { _id: req.u.id, [`mysteryBoxDays.${day}`]: st.openedToday === 0 ? { $exists: false } : st.openedToday },
-      { $set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, happyHour: hh, lastMysteryPrize: prize } },
-      { returnDocument: 'after' },
+      { activity: 'mystery', set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, happyHour: hh, lastMysteryPrize: prize } },
     );
     if (!upd) fail('task_done', 409);
     await appendEpisodicMemory(req.u.id, 'فتح صندوق الغموض وحصل على مضاعف ×1.35');
@@ -7014,10 +7091,9 @@ U.post('/ai/mystery/open', limiter('mystery', 8, 60000, (req) => req.u.id), wrap
   }
   const extraAds = 5;
   prize = { type: 'ads_boost', amount: extraAds, label: `📺 +${extraAds} إعلانات إضافية اليوم`, rarity: 'rare', day, at: now };
-  const upd = await users.findOneAndUpdate(
+  const upd = await mutate(
     { _id: req.u.id, [`mysteryBoxDays.${day}`]: st.openedToday === 0 ? { $exists: false } : st.openedToday },
-    { $set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, lastMysteryPrize: prize }, $inc: { [`adBonusDays.${day}`]: extraAds } },
-    { returnDocument: 'after' },
+    { activity: 'mystery', set: { [`mysteryBoxDays.${day}`]: st.openedToday + 1, lastMysteryPrize: prize }, inc: { [`adBonusDays.${day}`]: extraAds } },
   );
   if (!upd) fail('task_done', 409);
   await appendEpisodicMemory(req.u.id, `فتح صندوق الغموض وحصل على +${extraAds} إعلانات`);
@@ -7079,7 +7155,7 @@ U.post('/ai/squad/claim', limiter('squadclaim', 6, 60000, (req) => req.u.id), wr
   const paid = await credit(
     { _id: me.id, [`squadClaimedDays.${day}`]: { $ne: true } },
     'gift', 0.08, { ref: 'مكافأة مهمة الفريق اليومية' },
-    { set: { [`squadClaimedDays.${day}`]: true } },
+    { activity: 'squad', set: { [`squadClaimedDays.${day}`]: true } },
   );
   if (!paid) fail('task_done', 409);
   await appendEpisodicMemory(me.id, 'استلم مكافأة مهمة الفريق (+$0.08)');
@@ -7128,7 +7204,7 @@ U.post('/ai/peer-boost', limiter('peerboost', 5, 60000, (req) => req.u.id), wrap
   const paid = await credit(
     { _id: me.id, peerBoostDay: { $ne: day } },
     'gift', 0.01, { ref: `دفعة طاقة للصديق ${target.first_name || ''}` },
-    { set: { peerBoostDay: day, lastPeerBoostAt: now } },
+    { activity: 'peer', set: { peerBoostDay: day, lastPeerBoostAt: now } },
   );
   if (BOT_TOKEN) {
     await tgCall('sendMessage', {
@@ -7329,7 +7405,7 @@ const ADMIN = {
     const adBonus = Math.max(0, Number((x.adBonusDays || {})[day] || 0));
     const adLimit = (Number(c.ads?.dailyLimit) || ADS_DAILY_LIMIT) + adBonus;
     const adsTotal = adsTotalOf(x);
-    const { _id, history, withdrawals, taskState, taskDays, adDays, adBonusDays, onboarded, timeDays, activityLog, adEvents, ...user } = x; // eslint-disable-line no-unused-vars
+    const { _id, history, withdrawals, taskState, taskDays, adDays, adBonusDays, onboarded, timeDays, activityLog, adEvents, receiptState, ...user } = x; // eslint-disable-line no-unused-vars
     const [fr, aiChatDoc, impRows] = await Promise.all([
       users.find({ invitedBy: x.id }).sort({ joinedAt: -1 }).limit(500).toArray(),
       aiChatsC ? aiChatsC.findOne({ _id: x.id }).catch(() => null) : null,
@@ -7476,6 +7552,7 @@ const ADMIN = {
   delete: async (b) => {
     const x = await AU(b.id);
     await users.deleteOne({ _id: x.id });
+    await receiptJobs.deleteMany({ uid: x.id, joinedAt: x.joinedAt });
     await users.updateMany({ invitedBy: x.id }, { $set: { invitedBy: 0 } });
     return { ok: true };
   },
@@ -8572,7 +8649,7 @@ ${userMsgs.slice(0, 60).join('\n')}`;
   // إعادة ضبط كل البيانات (تجريبي — معطّل افتراضيًا لأنه يمسح قاعدة البيانات بالكامل)
   reset: async () => {
     if (!DEMO_TOOLS) fail('not_found', 404);
-    await Promise.all([users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, interViews].map((c) => c.deleteMany({})));
+    await Promise.all([users, tasksC, promos, settingsC, metaC, crashC, crashBets, treasureC, supportC, adImps, interViews, receiptJobs].map((c) => c.deleteMany({})));
     cfgCache = { at: 0, v: null };
     await seedTasks();
     return { ok: true };
@@ -8596,7 +8673,7 @@ app.post('/api/admin/:action', limiter('admin', 60, 60000), (req, res, next) => 
 
 /* ═══════════════ لوحة الإدارة الموحّدة (البوت + المتصفح /admin) ═══════════════ */
 const adminCore = createAdminCore({
-  getCollections: () => ({ users, tasksC, promos, settingsC, adminUsersC, adminAuditC }),
+  getCollections: () => ({ users, tasksC, promos, settingsC, adminUsersC, adminAuditC, receiptJobs }),
   CFG,
   RAW,
   resetCfgCache: () => { cfgCache = { at: 0, v: null }; },
