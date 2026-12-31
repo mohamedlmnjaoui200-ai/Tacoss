@@ -998,7 +998,7 @@ var __ADMIN_CORE_MOD = (() => {
               { $unwind: "$withdrawals" },
               { $group: { _id: "$withdrawals.status", n: { $sum: 1 }, amount: { $sum: "$withdrawals.amount" } } }
             ]).toArray(),
-            users2.find({ banned: { $ne: true } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, balance: 1, totalEarned: 1 } }).sort({ balance: -1 }).limit(10).toArray(),
+            users2.find({ banned: { $ne: true } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, balance: 1, totalEarned: 1 } }).sort({ balance: -1 }).limit(10).toArray(),
             users2.aggregate([
               { $match: { invitedBy: { $gt: 0 } } },
               { $group: { _id: "$invitedBy", count: { $sum: 1 } } },
@@ -1009,11 +1009,11 @@ var __ADMIN_CORE_MOD = (() => {
             tasksC2.countDocuments({})
           ]);
           const refIds = topRefAgg.map((r) => r._id);
-          const refUsers = refIds.length ? await users2.find({ _id: { $in: refIds } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, referralEarnings: 1 } }).toArray() : [];
+          const refUsers = refIds.length ? await users2.find({ _id: { $in: refIds } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, referralEarnings: 1 } }).toArray() : [];
           const refMap = new Map(refUsers.map((u) => [u.id, u]));
           const topReferrals = topRefAgg.map((r) => {
             const u = refMap.get(r._id) || { id: r._id };
-            return { id: r._id, name: fullName2(u), username: u.username || "", count: r.count, earned: r22(u.referralEarnings || 0) };
+            return { id: r._id, name: fullName2(u), username: u.username || "", photo_url: u.photo_url || "", count: r.count, earned: r22(u.referralEarnings || 0) };
           });
           const by = (s) => wd.find((x) => x._id === s) || { n: 0, amount: 0 };
           return {
@@ -1041,7 +1041,7 @@ var __ADMIN_CORE_MOD = (() => {
                 pendingProfit: r22(a.miningPendingProfit || 0),
                 netProfit: r22(a.miningProfitTracked || 0)
               },
-              topBalance: topBalance.map((u) => ({ id: u.id, name: fullName2(u), username: u.username || "", balance: r22(u.balance || 0), totalEarned: r22(u.totalEarned || 0) })),
+              topBalance: topBalance.map((u) => ({ id: u.id, name: fullName2(u), username: u.username || "", photo_url: u.photo_url || "", balance: r22(u.balance || 0), totalEarned: r22(u.totalEarned || 0) })),
               topReferrals
             }
           };
@@ -1083,6 +1083,7 @@ var __ADMIN_CORE_MOD = (() => {
               first_name: x.first_name || "",
               last_name: x.last_name || "",
               username: x.username || "",
+              photo_url: x.photo_url || "",
               balance: r22(x.balance || 0),
               points: Math.round(Number(x.points || 0)),
               totalEarned: r22(x.totalEarned || 0),
@@ -1104,7 +1105,7 @@ var __ADMIN_CORE_MOD = (() => {
           const x = await getUser2(uid);
           if (!x) fail2("not_found", 404);
           const [friends, inviter] = await Promise.all([
-            users2.find({ invitedBy: uid }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, joinedAt: 1, balance: 1, completed: 1 } }).sort({ joinedAt: -1 }).limit(100).toArray(),
+            users2.find({ invitedBy: uid }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, joinedAt: 1, balance: 1, completed: 1 } }).sort({ joinedAt: -1 }).limit(100).toArray(),
             x.invitedBy ? getUser2(x.invitedBy) : null
           ]);
           return {
@@ -1114,6 +1115,7 @@ var __ADMIN_CORE_MOD = (() => {
               first_name: x.first_name || "",
               last_name: x.last_name || "",
               username: x.username || "",
+              photo_url: x.photo_url || "",
               balance: r22(x.balance || 0),
               points: Math.round(Number(x.points || 0)),
               totalEarned: r22(x.totalEarned || 0),
@@ -1133,7 +1135,7 @@ var __ADMIN_CORE_MOD = (() => {
               withdrawals: (x.withdrawals || []).slice(0, 20),
               history: (x.history || []).slice(0, 30),
               friendsCount: friends.length,
-              friends: friends.map((f) => ({ id: f.id, name: fullName2(f), username: f.username || "", joinedAt: f.joinedAt || 0, completed: f.completed || 0 }))
+              friends: friends.map((f) => ({ id: f.id, name: fullName2(f), username: f.username || "", photo_url: f.photo_url || "", joinedAt: f.joinedAt || 0, completed: f.completed || 0 }))
             }
           };
         }
@@ -1351,7 +1353,7 @@ var __ADMIN_CORE_MOD = (() => {
           const status = String(b.status || "pending");
           const pipe = [
             { $match: { "withdrawals.0": { $exists: true } } },
-            { $project: { withdrawals: 1, first_name: 1, last_name: 1, username: 1, balance: 1 } },
+            { $project: { withdrawals: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, balance: 1 } },
             { $unwind: "$withdrawals" }
           ];
           if (status !== "all") {
@@ -1368,7 +1370,8 @@ var __ADMIN_CORE_MOD = (() => {
                   userId: "$_id",
                   userName: { $trim: { input: { $concat: [{ $ifNull: ["$first_name", ""] }, " ", { $ifNull: ["$last_name", ""] }] } } },
                   username: { $ifNull: ["$username", ""] },
-                  userBalance: { $ifNull: ["$balance", 0] }
+                  userBalance: { $ifNull: ["$balance", 0] },
+                  photo_url: { $ifNull: ["$photo_url", ""] }
                 }]
               }
             },
@@ -1437,7 +1440,7 @@ var __ADMIN_CORE_MOD = (() => {
             { $limit: 25 }
           ]).toArray();
           const ids = topAgg.map((r) => r._id);
-          const docs = ids.length ? await users2.find({ _id: { $in: ids } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, referralEarnings: 1 } }).toArray() : [];
+          const docs = ids.length ? await users2.find({ _id: { $in: ids } }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, referralEarnings: 1 } }).toArray() : [];
           const map = new Map(docs.map((d) => [d.id, d]));
           const totalInvited = await users2.countDocuments({ invitedBy: { $gt: 0 } });
           return {
@@ -1446,7 +1449,7 @@ var __ADMIN_CORE_MOD = (() => {
             totalInvited,
             top: topAgg.map((r) => {
               const u = map.get(r._id) || { id: r._id };
-              return { id: r._id, name: fullName2(u), username: u.username || "", count: r.count, earned: r22(u.referralEarnings || 0) };
+              return { id: r._id, name: fullName2(u), username: u.username || "", photo_url: u.photo_url || "", count: r.count, earned: r22(u.referralEarnings || 0) };
             })
           };
         }
@@ -1455,10 +1458,10 @@ var __ADMIN_CORE_MOD = (() => {
           const uid = Number(b.id);
           const u = await getUser2(uid);
           if (!u) fail2("not_found", 404);
-          const list = await users2.find({ invitedBy: uid }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, joinedAt: 1, completed: 1, balance: 1 } }).sort({ joinedAt: -1 }).limit(200).toArray();
+          const list = await users2.find({ invitedBy: uid }, { projection: { id: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, joinedAt: 1, completed: 1, balance: 1 } }).sort({ joinedAt: -1 }).limit(200).toArray();
           return {
             user: { id: u.id, name: fullName2(u), referralEarnings: r22(u.referralEarnings || 0) },
-            referrals: list.map((x) => ({ id: x.id, name: fullName2(x), username: x.username || "", joinedAt: x.joinedAt || 0, completed: x.completed || 0, balance: r22(x.balance || 0) }))
+            referrals: list.map((x) => ({ id: x.id, name: fullName2(x), username: x.username || "", photo_url: x.photo_url || "", joinedAt: x.joinedAt || 0, completed: x.completed || 0, balance: r22(x.balance || 0) }))
           };
         }
         case "referrals.updateSettings": {
@@ -2472,104 +2475,395 @@ var ADMIN_WEB_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<title>Money Slayer — لوحة الإدارة الموحّدة</title>
+<title>Money Slayer — لوحة القيادة الفاخرة</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
-<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap" rel="stylesheet"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet"/>
 <style>
 :root{
-  --bg:#070d19;--s1:#0f172a;--s2:#152038;--s3:#1c2b4a;--ln:rgba(148,179,230,.15);
-  --tx:#f1f5f9;--mu:#94a3b8;--gold:#fbbf24;--gold2:#f59e0b;--em:#10b981;--rd:#ef4444;--bl:#38bdf8;--vi:#a78bfa;
-  --r:16px;--f:'Cairo',system-ui,-apple-system,sans-serif;
+  --bg:#050811;
+  --bg2:#0a1020;
+  --s1:rgba(14,22,40,.88);
+  --s1-solid:#0e1628;
+  --s2:rgba(22,33,58,.78);
+  --s3:rgba(30,45,78,.85);
+  --ln:rgba(148,179,230,.12);
+  --ln-hi:rgba(245,196,81,.32);
+  --tx:#f4f7fb;
+  --tx2:#cbd5e1;
+  --mu:#8a9bb8;
+  --gold:#f5c451;
+  --gold2:#d99a26;
+  --gold-soft:rgba(245,196,81,.14);
+  --em:#10b981;
+  --em-soft:rgba(16,185,129,.14);
+  --rd:#ef4444;
+  --rd-soft:rgba(239,68,68,.14);
+  --bl:#38bdf8;
+  --bl-soft:rgba(56,189,248,.14);
+  --vi:#a78bfa;
+  --vi-soft:rgba(167,139,250,.14);
+  --r:18px;
+  --r-sm:12px;
+  --shadow:0 20px 50px -15px rgba(0,0,0,.65);
+  --f:'Cairo',system-ui,-apple-system,sans-serif;
 }
 *{box-sizing:border-box;margin:0;padding:0;font-family:var(--f)}
-body{background:radial-gradient(ellipse 80% 45% at 50% -10%,rgba(251,191,36,.12),transparent),var(--bg);color:var(--tx);min-height:100vh;line-height:1.55}
+html{scroll-behavior:smooth}
+body{
+  background:
+    radial-gradient(ellipse 75% 45% at 85% -10%,rgba(245,196,81,.11),transparent 60%),
+    radial-gradient(ellipse 65% 45% at 10% 110%,rgba(99,102,241,.10),transparent 60%),
+    radial-gradient(ellipse 50% 40% at 50% 50%,rgba(16,185,129,.04),transparent 70%),
+    var(--bg);
+  color:var(--tx);
+  min-height:100vh;
+  line-height:1.55;
+  -webkit-font-smoothing:antialiased;
+}
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(148,179,230,.18);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:rgba(245,196,81,.35)}
 button,input,select,textarea{font-family:inherit;color:inherit;outline:none}
 button{cursor:pointer;border:none;background:none}
+a{color:inherit;text-decoration:none}
 .hidden{display:none!important}
 .ltr{direction:ltr;unicode-bidi:bidi-override;display:inline-block}
+.num{font-variant-numeric:tabular-nums}
 
-/* Login */
-.login-wrap{min-height:100vh;display:grid;place-items:center;padding:20px}
-.login-card{width:100%;max-width:410px;background:var(--s1);border:1px solid var(--ln);border-radius:24px;padding:28px 24px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
-.login-logo{width:56px;height:56px;border-radius:16px;background:linear-gradient(135deg,var(--gold),var(--gold2));color:#1a1003;display:grid;place-items:center;font-weight:900;font-size:24px;margin:0 auto 14px}
-.login-card h1{text-align:center;font-size:21px;font-weight:800;margin-bottom:4px}
-.login-card p{text-align:center;color:var(--mu);font-size:13px;margin-bottom:20px}
+/* ═══ Login Screen ═══ */
+.login-wrap{min-height:100vh;display:grid;place-items:center;padding:24px;position:relative;overflow:hidden}
+.login-wrap::before{
+  content:"";position:absolute;width:480px;height:480px;border-radius:50%;
+  background:radial-gradient(circle,rgba(245,196,81,.14),transparent 68%);
+  top:50%;left:50%;transform:translate(-50%,-50%);pointer-events:none;filter:blur(24px);
+}
+.login-card{
+  position:relative;width:100%;max-width:430px;
+  background:linear-gradient(180deg,rgba(16,25,45,.92),rgba(9,15,28,.96));
+  backdrop-filter:blur(24px);
+  border:1px solid rgba(245,196,81,.22);
+  border-radius:26px;padding:34px 28px;
+  box-shadow:0 32px 80px rgba(0,0,0,.7),inset 0 1px 0 rgba(255,255,255,.07);
+}
+.login-logo{
+  width:64px;height:64px;border-radius:20px;
+  background:linear-gradient(135deg,#fde68a 0%,var(--gold) 45%,var(--gold2) 100%);
+  color:#1a1003;display:grid;place-items:center;font-weight:900;font-size:25px;
+  margin:0 auto 16px;
+  box-shadow:0 12px 32px rgba(245,196,81,.32),inset 0 1px 1px rgba(255,255,255,.6);
+}
+.login-card h1{text-align:center;font-size:22px;font-weight:900;margin-bottom:4px;letter-spacing:-.2px}
+.login-card p{text-align:center;color:var(--mu);font-size:13px;margin-bottom:24px}
 
-/* Layout */
-.app{display:grid;grid-template-columns:250px 1fr;min-height:100vh}
-.side{background:var(--s1);border-inline-end:1px solid var(--ln);padding:18px 14px;display:flex;flex-direction:column;gap:6px;position:sticky;top:0;height:100vh;overflow-y:auto}
-.brand{display:flex;align-items:center;gap:10px;padding:8px 10px 16px;border-bottom:1px solid var(--ln);margin-bottom:8px}
-.brand-ic{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,var(--gold),var(--gold2));color:#1c1104;display:grid;place-items:center;font-weight:900;font-size:18px;flex:none}
-.brand b{font-size:15px;display:block}
-.brand small{font-size:11.5px;color:var(--gold)}
-.nav-btn{width:100%;text-align:right;padding:11px 13px;border-radius:12px;font-size:14px;font-weight:700;color:var(--mu);display:flex;align-items:center;gap:10px;transition:.15s}
-.nav-btn:hover{background:var(--s2);color:var(--tx)}
-.nav-btn.on{background:linear-gradient(90deg,rgba(251,191,36,.18),rgba(251,191,36,.04));color:var(--gold);border:1px solid rgba(251,191,36,.28)}
-.side-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--ln)}
-.main{padding:22px;max-width:1280px;width:100%;margin:0 auto}
-.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap}
-.topbar h2{font-size:21px;font-weight:800}
-.menu-toggle{display:none;background:var(--s2);border:1px solid var(--ln);padding:8px 12px;border-radius:10px;font-weight:700}
+/* ═══ App Shell ═══ */
+.app{display:grid;grid-template-columns:272px 1fr;min-height:100vh}
+.side{
+  background:rgba(8,13,25,.88);
+  backdrop-filter:blur(22px);
+  border-inline-end:1px solid var(--ln);
+  padding:20px 14px;
+  display:flex;flex-direction:column;gap:4px;
+  position:sticky;top:0;height:100vh;overflow-y:auto;
+  z-index:85;
+}
+.brand{
+  display:flex;align-items:center;gap:12px;
+  padding:6px 10px 18px;border-bottom:1px solid var(--ln);margin-bottom:10px;
+}
+.brand-ic{
+  width:42px;height:42px;border-radius:14px;
+  background:linear-gradient(135deg,#fde68a 0%,var(--gold) 45%,var(--gold2) 100%);
+  color:#1c1104;display:grid;place-items:center;font-weight:900;font-size:17px;flex:none;
+  box-shadow:0 8px 22px rgba(245,196,81,.26);
+}
+.brand b{
+  font-size:16px;font-weight:900;display:block;
+  background:linear-gradient(90deg,#fff,#fde68a);
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;
+}
+.brand small{font-size:11.5px;color:var(--gold);font-weight:700;opacity:.9}
+.nav-sec{
+  font-size:10.5px;font-weight:800;color:rgba(138,155,184,.65);
+  padding:10px 12px 4px;letter-spacing:.4px;
+}
+.nav-btn{
+  width:100%;text-align:right;padding:10px 12px;border-radius:13px;
+  font-size:13.5px;font-weight:700;color:var(--mu);
+  display:flex;align-items:center;gap:11px;transition:.18s ease;
+  position:relative;border:1px solid transparent;
+}
+.nav-btn svg{width:18px;height:18px;flex:none;opacity:.78;transition:.18s}
+.nav-btn:hover{background:rgba(255,255,255,.04);color:var(--tx)}
+.nav-btn:hover svg{opacity:1}
+.nav-btn.on{
+  background:linear-gradient(90deg,rgba(245,196,81,.16),rgba(245,196,81,.03));
+  color:var(--gold);border-color:rgba(245,196,81,.26);
+  box-shadow:0 6px 20px rgba(0,0,0,.22);
+}
+.nav-btn.on svg{opacity:1;color:var(--gold)}
+.nav-btn.on::before{
+  content:"";position:absolute;inset-inline-start:-14px;top:22%;bottom:22%;width:3.5px;
+  border-radius:0 4px 4px 0;background:linear-gradient(180deg,#fde68a,var(--gold2));
+}
+.side-foot{
+  margin-top:auto;padding-top:14px;border-top:1px solid var(--ln);
+  display:flex;flex-direction:column;gap:10px;
+}
+.actor-box{
+  display:flex;align-items:center;gap:10px;
+  background:rgba(255,255,255,.03);border:1px solid var(--ln);
+  border-radius:14px;padding:10px 11px;
+}
+.actor-av{
+  width:36px;height:36px;border-radius:11px;flex:none;
+  background:linear-gradient(135deg,rgba(245,196,81,.25),rgba(167,139,250,.22));
+  border:1px solid rgba(245,196,81,.3);
+  display:grid;place-items:center;font-weight:900;font-size:13px;color:var(--gold);
+}
+.actor-meta{min-width:0;flex:1}
+.actor-meta b{display:block;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.actor-meta small{display:block;font-size:11px;color:var(--mu)}
 
-/* Cards & Grids */
-.grid{display:grid;gap:14px}
+/* ═══ Main & Topbar ═══ */
+.main-wrap{min-width:0;display:flex;flex-direction:column}
+.topbar{
+  position:sticky;top:0;z-index:60;
+  background:rgba(6,10,20,.78);backdrop-filter:blur(18px);
+  border-bottom:1px solid var(--ln);
+  padding:14px 26px;
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+}
+.top-left{display:flex;align-items:center;gap:12px}
+.top-left h2{font-size:19px;font-weight:900;letter-spacing:-.2px}
+.live-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:3px 10px;border-radius:999px;font-size:11px;font-weight:800;
+  background:rgba(16,185,129,.12);color:#34d399;border:1px solid rgba(16,185,129,.25);
+}
+.live-dot{width:7px;height:7px;border-radius:50%;background:#10b981;box-shadow:0 0 10px #10b981;animation:pulse 2s infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.85)}}
+.top-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.qsearch{
+  display:flex;align-items:center;gap:8px;
+  background:rgba(20,30,52,.85);border:1px solid var(--ln);
+  border-radius:12px;padding:6px 12px;min-width:230px;transition:.18s;
+}
+.qsearch:focus-within{border-color:var(--ln-hi);box-shadow:0 0 0 3px rgba(245,196,81,.08)}
+.qsearch input{background:none;border:none;font-size:12.5px;width:100%;color:var(--tx)}
+.qsearch input::placeholder{color:var(--mu)}
+.qsearch svg{width:15px;height:15px;color:var(--mu);flex:none}
+.menu-toggle{display:none;background:var(--s2);border:1px solid var(--ln);padding:8px 12px;border-radius:11px;font-weight:800;font-size:13px}
+.main{padding:24px 26px 40px;max-width:1360px;width:100%;margin:0 auto}
+
+/* ═══ Cards & KPIs ═══ */
+.grid{display:grid;gap:16px}
 .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .g2{grid-template-columns:repeat(2,minmax(0,1fr))}
-.card{background:var(--s1);border:1px solid var(--ln);border-radius:var(--r);padding:16px}
-.kpi small{color:var(--mu);font-size:12.5px;display:block}
-.kpi b{font-size:24px;font-weight:900;display:block;margin-top:4px;color:var(--gold)}
-.kpi.em b{color:var(--em)}.kpi.bl b{color:var(--bl)}.kpi.rd b{color:var(--rd)}.kpi.vi b{color:var(--vi)}
-.kpi span{font-size:11.5px;color:var(--mu)}
+.card{
+  background:linear-gradient(180deg,rgba(16,25,44,.9),rgba(10,17,31,.92));
+  border:1px solid var(--ln);border-radius:var(--r);padding:18px;
+  box-shadow:0 10px 30px -12px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.04);
+  transition:border-color .2s ease,transform .2s ease;
+}
+.card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.card-hd h3{font-size:15.5px;font-weight:800;display:flex;align-items:center;gap:8px}
+.kpi{position:relative;overflow:hidden;padding:18px}
+.kpi::before{
+  content:"";position:absolute;inset-inline:0;top:0;height:2.5px;
+  background:linear-gradient(90deg,transparent,var(--kpi-c,var(--gold)),transparent);opacity:.85;
+}
+.kpi:hover{border-color:rgba(245,196,81,.24);transform:translateY(-2px)}
+.kpi-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.kpi-ic{
+  width:36px;height:36px;border-radius:11px;display:grid;place-items:center;
+  background:var(--kpi-bg,var(--gold-soft));color:var(--kpi-c,var(--gold));
+  border:1px solid rgba(255,255,255,.06);font-size:16px;
+}
+.kpi small{color:var(--mu);font-size:12.5px;font-weight:700;display:block}
+.kpi b{font-size:26px;font-weight:900;display:block;color:var(--kpi-c,var(--gold));line-height:1.2;font-variant-numeric:tabular-nums}
+.kpi span{font-size:11.5px;color:var(--mu);display:block;margin-top:6px}
+.kpi.em{--kpi-c:var(--em);--kpi-bg:var(--em-soft)}
+.kpi.bl{--kpi-c:var(--bl);--kpi-bg:var(--bl-soft)}
+.kpi.rd{--kpi-c:var(--rd);--kpi-bg:var(--rd-soft)}
+.kpi.vi{--kpi-c:var(--vi);--kpi-bg:var(--vi-soft)}
 
-/* Inputs & Buttons */
+/* Progress Bar */
+.bar-track{height:10px;border-radius:999px;background:rgba(255,255,255,.06);overflow:hidden;display:flex;margin:10px 0 8px}
+.bar-seg{height:100%;transition:width .4s ease}
+.bar-legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--mu)}
+.bar-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-inline-end:5px;vertical-align:middle}
+
+/* ═══ Avatars & Lightbox ═══ */
+.u-cell{display:flex;align-items:center;gap:11px;min-width:0}
+.av-wrap{
+  position:relative;flex:none;border-radius:50%;overflow:hidden;
+  background:linear-gradient(135deg,#1e293b,#0f172a);
+  border:2px solid rgba(245,196,81,.32);
+  box-shadow:0 4px 14px rgba(0,0,0,.35);
+  display:grid;place-items:center;user-select:none;
+}
+.av-sm{width:34px;height:34px;font-size:12px}
+.av-md{width:40px;height:40px;font-size:13.5px}
+.av-lg{width:76px;height:76px;font-size:24px;border-width:2.5px;box-shadow:0 12px 30px rgba(0,0,0,.5)}
+.av-xl{width:230px;height:230px;font-size:64px;border-width:3px;margin:0 auto;box-shadow:0 20px 50px rgba(0,0,0,.65)}
+.av-click{cursor:zoom-in;transition:transform .18s ease,border-color .18s ease}
+.av-click:hover{transform:scale(1.07);border-color:var(--gold)}
+.av-img{width:100%;height:100%;object-fit:cover;display:block;position:relative;z-index:2}
+.av-fb{
+  position:absolute;inset:0;display:grid;place-items:center;
+  font-weight:900;color:#fff;letter-spacing:.3px;z-index:1;
+}
+.av-ring-banned{border-color:rgba(239,68,68,.65)!important}
+.u-info{min-width:0;line-height:1.35}
+.u-name{font-weight:800;font-size:13.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px}
+.u-sub{font-size:11.5px;color:var(--mu);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px}
+.rank-badge{
+  width:24px;height:24px;border-radius:8px;display:inline-grid;place-items:center;
+  font-size:11px;font-weight:900;flex:none;background:rgba(255,255,255,.06);color:var(--mu);
+}
+.rank-1{background:linear-gradient(135deg,#fde68a,#d99a26);color:#1a1003}
+.rank-2{background:linear-gradient(135deg,#e2e8f0,#94a3b8);color:#0f172a}
+.rank-3{background:linear-gradient(135deg,#fdba74,#c2410c);color:#fff}
+
+/* ═══ Inputs, Buttons & Chips ═══ */
 .fld{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}
-.fld label{font-size:12.5px;color:var(--mu);font-weight:700}
-.in{width:100%;background:var(--s2);border:1px solid var(--ln);border-radius:11px;padding:10px 12px;font-size:13.5px}
-.in:focus{border-color:var(--gold)}
+.fld label{font-size:12px;color:var(--mu);font-weight:700}
+.in{
+  width:100%;background:rgba(15,23,42,.85);border:1px solid var(--ln);
+  border-radius:12px;padding:10px 13px;font-size:13.5px;transition:.16s;
+}
+.in:focus{border-color:var(--gold);box-shadow:0 0 0 3px rgba(245,196,81,.1)}
 textarea.in{min-height:86px;resize:vertical}
-.btn{padding:9px 15px;border-radius:11px;font-size:13px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--s2);border:1px solid var(--ln);transition:.15s}
-.btn:hover{filter:brightness(1.12)}
-.btn.pri{background:linear-gradient(135deg,var(--gold),var(--gold2));color:#1c1104;border:none;font-weight:800}
-.btn.em{background:rgba(16,185,129,.16);color:#34d399;border-color:rgba(16,185,129,.35)}
-.btn.rd{background:rgba(239,68,68,.16);color:#f87171;border-color:rgba(239,68,68,.35)}
-.btn.bl{background:rgba(56,189,248,.16);color:#7dd3fc;border-color:rgba(56,189,248,.35)}
-.btn.sm{padding:6px 10px;font-size:12px;border-radius:9px}
+.btn{
+  padding:9px 15px;border-radius:12px;font-size:13px;font-weight:700;
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  background:rgba(25,38,66,.85);border:1px solid var(--ln);transition:.16s;
+  white-space:nowrap;
+}
+.btn:hover{border-color:rgba(148,179,230,.32);background:rgba(34,50,84,.95);transform:translateY(-1px)}
+.btn:active{transform:translateY(0)}
+.btn.pri{
+  background:linear-gradient(135deg,#fde68a 0%,var(--gold) 45%,var(--gold2) 100%);
+  color:#1a1003;border:none;font-weight:900;
+  box-shadow:0 8px 22px rgba(245,196,81,.22);
+}
+.btn.pri:hover{filter:brightness(1.06);box-shadow:0 10px 26px rgba(245,196,81,.32)}
+.btn.em{background:var(--em-soft);color:#34d399;border-color:rgba(16,185,129,.32)}
+.btn.rd{background:var(--rd-soft);color:#f87171;border-color:rgba(239,68,68,.32)}
+.btn.bl{background:var(--bl-soft);color:#7dd3fc;border-color:rgba(56,189,248,.32)}
+.btn.sm{padding:6px 11px;font-size:12px;border-radius:9px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
-/* Tables */
-.tbl-wrap{overflow-x:auto}
+.chips{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:14px}
+.chip{
+  padding:7px 14px;border-radius:999px;font-size:12.5px;font-weight:700;
+  background:rgba(20,31,54,.8);border:1px solid var(--ln);color:var(--mu);transition:.16s;
+}
+.chip:hover{color:var(--tx);border-color:rgba(148,179,230,.3)}
+.chip.on{
+  background:linear-gradient(135deg,rgba(245,196,81,.2),rgba(245,196,81,.06));
+  color:var(--gold);border-color:rgba(245,196,81,.4);
+}
+.copy-id{
+  font-size:12px;color:var(--tx2);background:rgba(255,255,255,.04);
+  border:1px solid var(--ln);padding:2px 8px;border-radius:8px;cursor:pointer;transition:.15s;
+}
+.copy-id:hover{border-color:var(--gold);color:var(--gold)}
+
+/* ═══ Tables ═══ */
+.tbl-wrap{overflow-x:auto;border-radius:12px}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:10px 10px;text-align:right;border-bottom:1px solid var(--ln);vertical-align:middle}
-th{color:var(--mu);font-weight:700;font-size:12px;white-space:nowrap}
-.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:800;background:var(--s2);color:var(--mu)}
-.pill.ok{background:rgba(16,185,129,.16);color:#34d399}
-.pill.warn{background:rgba(251,191,36,.16);color:var(--gold)}
-.pill.bad{background:rgba(239,68,68,.16);color:#f87171}
-.pill.bl{background:rgba(56,189,248,.16);color:#7dd3fc}
+thead th{
+  color:var(--mu);font-weight:800;font-size:11.5px;white-space:nowrap;
+  padding:11px 12px;text-align:right;
+  background:rgba(255,255,255,.025);border-bottom:1px solid var(--ln);
+}
+tbody td{padding:11px 12px;text-align:right;border-bottom:1px solid rgba(148,179,230,.08);vertical-align:middle}
+tbody tr{transition:background .14s ease}
+tbody tr:hover{background:rgba(245,196,81,.04)}
+tbody tr.clickable{cursor:pointer}
+tbody tr:last-child td{border-bottom:none}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:800;background:var(--s2);color:var(--mu)}
+.pill.ok{background:var(--em-soft);color:#34d399;border:1px solid rgba(16,185,129,.22)}
+.pill.warn{background:var(--gold-soft);color:var(--gold);border:1px solid rgba(245,196,81,.25)}
+.pill.bad{background:var(--rd-soft);color:#f87171;border:1px solid rgba(239,68,68,.25)}
+.pill.bl{background:var(--bl-soft);color:#7dd3fc;border:1px solid rgba(56,189,248,.25)}
 
-/* Toggle Switch */
-.tog{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:var(--s2);border:1px solid var(--ln);border-radius:12px}
-.tog input{width:20px;height:20px;accent-color:var(--gold)}
+/* ═══ Modern Toggle Switch ═══ */
+.tog{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:12px 14px;background:rgba(15,23,42,.75);border:1px solid var(--ln);
+  border-radius:13px;cursor:pointer;transition:.16s;
+}
+.tog:hover{border-color:rgba(148,179,230,.28)}
+.tog span{font-size:13px;font-weight:700}
+.tog input{
+  appearance:none;-webkit-appearance:none;width:44px;height:24px;border-radius:999px;
+  background:rgba(148,163,184,.25);position:relative;cursor:pointer;transition:.2s;flex:none;
+}
+.tog input::after{
+  content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;
+  background:#fff;transition:.2s;box-shadow:0 2px 6px rgba(0,0,0,.35);
+}
+.tog input:checked{background:linear-gradient(135deg,var(--gold),var(--gold2))}
+.tog input:checked::after{transform:translateX(20px)}
 
-/* Modal & Toast */
-.veil{position:fixed;inset:0;background:rgba(2,6,18,.78);backdrop-filter:blur(4px);display:grid;place-items:center;padding:16px;z-index:100}
-.modal{width:100%;max-width:560px;max-height:90vh;overflow-y:auto;background:var(--s1);border:1px solid var(--ln);border-radius:20px;padding:20px;box-shadow:0 24px 60px rgba(0,0,0,.6)}
-.modal h3{font-size:17px;font-weight:800;margin-bottom:12px}
-.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--s2);border:1px solid var(--gold);color:var(--tx);padding:10px 18px;border-radius:999px;font-size:13px;font-weight:700;z-index:200;box-shadow:0 12px 30px rgba(0,0,0,.5)}
+/* ═══ Modal, User Hero & Toast ═══ */
+.veil{
+  position:fixed;inset:0;background:rgba(2,5,14,.8);backdrop-filter:blur(7px);
+  display:grid;place-items:center;padding:16px;z-index:120;animation:fadeIn .16s ease;
+}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes popIn{from{opacity:0;transform:scale(.96) translateY(8px)}to{opacity:1;transform:none}}
+.modal{
+  width:100%;max-width:680px;max-height:90vh;overflow-y:auto;
+  background:linear-gradient(180deg,#10192e,#0a1020);
+  border:1px solid rgba(245,196,81,.22);border-radius:22px;padding:22px;
+  box-shadow:0 32px 80px rgba(0,0,0,.75),inset 0 1px 0 rgba(255,255,255,.06);
+  animation:popIn .18s ease;
+}
+.modal.sm-modal{max-width:420px;text-align:center}
+.modal h3{font-size:17px;font-weight:900;margin-bottom:14px}
+.u-hero{
+  display:flex;align-items:center;gap:16px;padding:16px;border-radius:16px;
+  background:linear-gradient(135deg,rgba(245,196,81,.1),rgba(56,189,248,.05));
+  border:1px solid rgba(245,196,81,.22);margin-bottom:16px;flex-wrap:wrap;
+}
+.u-hero-info{flex:1;min-width:180px}
+.u-hero-info h3{margin-bottom:4px;font-size:19px}
+.m-tabs{display:flex;gap:6px;border-bottom:1px solid var(--ln);padding-bottom:10px;margin-bottom:14px;flex-wrap:wrap}
+.m-tab{padding:7px 13px;border-radius:10px;font-size:12.5px;font-weight:800;color:var(--mu);background:rgba(255,255,255,.03)}
+.m-tab.on{background:var(--gold-soft);color:var(--gold);border:1px solid rgba(245,196,81,.3)}
+
+.toast{
+  position:fixed;bottom:22px;left:50%;transform:translateX(-50%);
+  background:rgba(15,23,42,.95);backdrop-filter:blur(12px);
+  border:1px solid var(--gold);color:var(--tx);
+  padding:11px 20px;border-radius:999px;font-size:13px;font-weight:800;
+  z-index:220;box-shadow:0 16px 40px rgba(0,0,0,.6);
+}
 .toast.err{border-color:var(--rd);color:#fca5a5}
+.side-backdrop{display:none;position:fixed;inset:0;background:rgba(2,5,14,.68);backdrop-filter:blur(3px);z-index:80}
+.side-backdrop.show{display:block}
+.empty{text-align:center;padding:28px 14px;color:var(--mu);font-size:13.5px}
 
-@media (max-width:960px){
+@media (max-width:980px){
   .app{grid-template-columns:1fr}
-  .side{position:fixed;inset-block:0;inset-inline-start:0;width:260px;z-index:90;transform:translateX(110%);transition:.2s}
+  .side{position:fixed;inset-block:0;inset-inline-start:0;width:276px;transform:translateX(110%);transition:transform .22s ease}
   .side.open{transform:translateX(0)}
-  .menu-toggle{display:inline-flex}
+  .menu-toggle{display:inline-flex;align-items:center;gap:6px}
   .g4,.g3{grid-template-columns:repeat(2,minmax(0,1fr))}
   .g2{grid-template-columns:1fr}
-  .main{padding:14px}
+  .main{padding:16px}
+  .topbar{padding:12px 16px}
+  .qsearch{min-width:170px;flex:1}
 }
-@media (max-width:520px){
+@media (max-width:540px){
   .g4,.g3{grid-template-columns:1fr}
+  .live-pill{display:none}
 }
 </style>
 </head>
@@ -2578,8 +2872,8 @@ th{color:var(--mu);font-weight:700;font-size:12px;white-space:nowrap}
 <div id="loginView" class="login-wrap">
   <form id="loginForm" class="login-card">
     <div class="login-logo">MS</div>
-    <h1>لوحة إدارة Money Slayer</h1>
-    <p>نفس البيانات والصلاحيات بين البوت والمتصفح</p>
+    <h1>Money Slayer Admin</h1>
+    <p>بوابة الإدارة الموحّدة — نفس البيانات والصلاحيات بين البوت والمتصفح</p>
     <div class="fld">
       <label>اسم المستخدم (أو اتركه فارغًا عند الدخول بمعرّف تيليجرام)</label>
       <input id="lUser" class="in" autocomplete="username" placeholder="admin"/>
@@ -2592,10 +2886,12 @@ th{color:var(--mu);font-weight:700;font-size:12px;white-space:nowrap}
       <label>كلمة مرور اللوحة</label>
       <input id="lPass" class="in" type="password" autocomplete="current-password" required placeholder="••••••••"/>
     </div>
-    <button type="submit" class="btn pri" style="width:100%;padding:12px">تسجيل الدخول الآمن</button>
-    <p id="lErr" style="color:#f87171;margin-top:10px;margin-bottom:0;font-size:12.5px"></p>
+    <button type="submit" class="btn pri" style="width:100%;padding:12px;font-size:14px;margin-top:4px">تسجيل الدخول الآمن</button>
+    <p id="lErr" style="color:#f87171;margin-top:12px;margin-bottom:0;font-size:12.5px"></p>
   </form>
 </div>
+
+<div id="sideBackdrop" class="side-backdrop"></div>
 
 <div id="appView" class="app hidden">
   <aside id="sidebar" class="side">
@@ -2603,33 +2899,88 @@ th{color:var(--mu);font-weight:700;font-size:12px;white-space:nowrap}
       <div class="brand-ic">MS</div>
       <div><b>Money Slayer</b><small id="actorRole">—</small></div>
     </div>
-    <button class="nav-btn on" data-tab="stats" data-perm="stats.view">📊 الإحصائيات</button>
-    <button class="nav-btn" data-tab="users" data-perm="users.view">👥 المستخدمون</button>
-    <button class="nav-btn" data-tab="tasks" data-perm="tasks.view">🎯 المهام</button>
-    <button class="nav-btn" data-tab="ads" data-perm="settings.view">📺 الإعلانات</button>
-    <button class="nav-btn" data-tab="interstitial" data-perm="settings.view">⚡ الإعلانات المنبثقة Interstitial</button>
-    <button class="nav-btn" data-tab="withdrawals" data-perm="withdrawals.view">💸 السحوبات</button>
-    <button class="nav-btn" data-tab="referrals" data-perm="referrals.view">🤝 الإحالات</button>
-    <button class="nav-btn" data-tab="settings" data-perm="settings.view">⚙️ الإعدادات والصيانة</button>
-    <button class="nav-btn" data-tab="notify" data-perm="notify.single">📢 الإشعارات</button>
-    <button class="nav-btn" data-tab="admins" data-perm="*">👑 الأدمن والصلاحيات</button>
-    <button class="nav-btn" data-tab="audit" data-perm="audit.view">📜 سجل التدقيق</button>
+
+    <div class="nav-sec">لوحة القيادة</div>
+    <button class="nav-btn on" data-tab="stats" data-perm="stats.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+      <span>الإحصائيات الشاملة</span>
+    </button>
+    <button class="nav-btn" data-tab="users" data-perm="users.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>المستخدمون والحسابات</span>
+    </button>
+
+    <div class="nav-sec">العمليات والإيرادات</div>
+    <button class="nav-btn" data-tab="tasks" data-perm="tasks.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 11 3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      <span>المهام</span>
+    </button>
+    <button class="nav-btn" data-tab="ads" data-perm="settings.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m10 9 5 3-5 3z"/></svg>
+      <span>الإعلانات</span>
+    </button>
+    <button class="nav-btn" data-tab="interstitial" data-perm="settings.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+      <span>الإعلانات المنبثقة</span>
+    </button>
+    <button class="nav-btn" data-tab="withdrawals" data-perm="withdrawals.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>
+      <span>السحوبات</span>
+    </button>
+    <button class="nav-btn" data-tab="referrals" data-perm="referrals.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"/></svg>
+      <span>الإحالات</span>
+    </button>
+
+    <div class="nav-sec">النظام والأمان</div>
+    <button class="nav-btn" data-tab="settings" data-perm="settings.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>الإعدادات والصيانة</span>
+    </button>
+    <button class="nav-btn" data-tab="notify" data-perm="notify.single">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      <span>الإشعارات</span>
+    </button>
+    <button class="nav-btn" data-tab="admins" data-perm="*">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>الأدمن والصلاحيات</span>
+    </button>
+    <button class="nav-btn" data-tab="audit" data-perm="audit.view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
+      <span>سجل التدقيق</span>
+    </button>
+
     <div class="side-foot">
-      <div id="actorName" style="font-size:12.5px;color:var(--mu);margin-bottom:8px"></div>
-      <button id="logoutBtn" class="btn rd" style="width:100%">تسجيل الخروج</button>
+      <div class="actor-box">
+        <div class="actor-av" id="actorAv">AD</div>
+        <div class="actor-meta">
+          <b id="actorName">—</b>
+          <small id="actorSub">جلسة آمنة</small>
+        </div>
+      </div>
+      <button id="logoutBtn" class="btn rd sm" style="width:100%">تسجيل الخروج</button>
     </div>
   </aside>
 
-  <main class="main">
-    <div class="topbar">
-      <div class="row">
+  <div class="main-wrap">
+    <header class="topbar">
+      <div class="top-left">
         <button id="menuBtn" class="menu-toggle">☰ القائمة</button>
-        <h2 id="pageTitle">الإحصائيات</h2>
+        <h2 id="pageTitle">الإحصائيات الشاملة</h2>
+        <span class="live-pill"><i class="live-dot"></i> النظام متصل</span>
       </div>
-      <button id="refreshBtn" class="btn sm">🔄 تحديث</button>
-    </div>
-    <div id="content"></div>
-  </main>
+      <div class="top-right">
+        <div class="qsearch">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="globalSearch" placeholder="بحث سريع بـ ID أو اسم…"/>
+        </div>
+        <button id="refreshBtn" class="btn sm">↻ تحديث</button>
+      </div>
+    </header>
+    <main class="main">
+      <div id="content"></div>
+    </main>
+  </div>
 </div>
 
 <div id="modalVeil" class="veil hidden">
@@ -2643,6 +2994,18 @@ const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const money = n => '$' + Number(n || 0).toFixed(2);
 const dt = ms => ms ? new Date(ms).toLocaleString('ar-EG', {dateStyle:'short',timeStyle:'short'}) : '—';
+const relTime = ms => {
+  if(!ms) return '—';
+  const diff = Math.max(0, Date.now() - Number(ms));
+  const m = Math.floor(diff / 60000);
+  if(m < 2) return 'الآن';
+  if(m < 60) return \`منذ \${m} د\`;
+  const h = Math.floor(m / 60);
+  if(h < 24) return \`منذ \${h} س\`;
+  const d = Math.floor(h / 24);
+  if(d < 7) return \`منذ \${d} يوم\`;
+  return dt(ms);
+};
 
 let ACTOR = null;
 let CUR_TAB = 'stats';
@@ -2654,6 +3017,60 @@ function toast(msg, err=false){
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.add('hidden'), 3400);
 }
+
+window.copyText = (txt, label='تم النسخ') => {
+  if(navigator.clipboard) navigator.clipboard.writeText(String(txt)).then(() => toast(label + ': ' + txt)).catch(() => {});
+  else toast(String(txt));
+};
+
+/* ═══ Profile Avatar Helpers ═══ */
+const AV_GRADS = [
+  'linear-gradient(135deg,#f59e0b,#b45309)',
+  'linear-gradient(135deg,#10b981,#047857)',
+  'linear-gradient(135deg,#38bdf8,#1d4ed8)',
+  'linear-gradient(135deg,#a78bfa,#6d28d9)',
+  'linear-gradient(135deg,#f43f5e,#9f1239)',
+  'linear-gradient(135deg,#14b8a6,#0f766e)',
+];
+function initialsOf(name){
+  const parts = String(name || '').trim().split(/\\s+/).filter(Boolean);
+  if(!parts.length) return '?';
+  return parts.length > 1 ? (parts[0][0] + parts[1][0]).toUpperCase() : parts[0].slice(0,2).toUpperCase();
+}
+function gradFor(uid){
+  return AV_GRADS[Math.abs(Number(uid || 0)) % AV_GRADS.length];
+}
+function avatarHtml(u, size='md', clickable=true){
+  const uid = Number(u.id ?? u.userId ?? u.uid ?? 0);
+  const name = u.name || u.userName || ('#' + uid);
+  const uname = u.username || '';
+  const banned = !!u.banned;
+  const src = uid > 0 ? \`/admin/api/avatar/\${uid}\` : '';
+  const clickAttr = clickable && uid > 0
+    ? \`onclick="event.stopPropagation();previewAvatar(\${uid},'\${esc(name).replace(/'/g,'&#39;')}','\${esc(uname).replace(/'/g,'&#39;')}')" title="اضغط لتكبير صورة البروفايل"\`
+    : '';
+  return \`<div class="av-wrap av-\${size} \${clickable?'av-click':''} \${banned?'av-ring-banned':''}" \${clickAttr}>
+    <div class="av-fb" style="background:\${gradFor(uid)}">\${esc(initialsOf(name))}</div>
+    \${src ? \`<img class="av-img" src="\${src}" loading="lazy" referrerpolicy="no-referrer" alt="\${esc(name)}" onerror="this.remove()"/>\` : ''}
+  </div>\`;
+}
+window.previewAvatar = (uid, name, username) => {
+  openModal(\`
+    <div style="text-align:center">
+      \${avatarHtml({id:uid, name, username}, 'xl', false)}
+      <h3 style="margin:16px 0 4px">\${esc(name)}</h3>
+      <div style="color:var(--mu);font-size:13px;margin-bottom:14px">
+        \${username ? \`<span class="ltr" style="color:var(--bl)">@\${esc(username)}</span> · \` : ''}
+        <span class="copy-id ltr" onclick="copyText('\${uid}','تم نسخ المعرّف')">ID: \${uid}</span>
+      </div>
+      <div class="row" style="justify-content:center">
+        \${can('users.view') ? \`<button class="btn pri sm" onclick="openUser(\${uid})">👤 فتح ملف الحساب</button>\` : ''}
+        \${username ? \`<a class="btn bl sm" href="https://t.me/\${encodeURIComponent(username)}" target="_blank" rel="noopener">✈️ تيليجرام</a>\` : ''}
+        <button class="btn sm" onclick="closeModal()">إغلاق</button>
+      </div>
+    </div>
+  \`, true);
+};
 
 function can(perm){
   if(!ACTOR || !ACTOR.perms) return false;
@@ -2678,19 +3095,22 @@ async function api(action, payload={}){
   return j;
 }
 
-function openModal(html){
-  $('#modalBox').innerHTML = html;
+function openModal(html, small=false){
+  const box = $('#modalBox');
+  box.className = 'modal' + (small ? ' sm-modal' : '');
+  box.innerHTML = html;
   $('#modalVeil').classList.remove('hidden');
 }
 function closeModal(){ $('#modalVeil').classList.add('hidden'); }
 $('#modalVeil').addEventListener('click', e => { if(e.target === $('#modalVeil')) closeModal(); });
+document.addEventListener('keydown', e => { if(e.key === 'Escape') closeModal(); });
 
 function confirmDanger(title, text, onYes){
-  openModal(\`<h3>⚠️ \${esc(title)}</h3><p style="color:var(--mu);margin-bottom:16px">\${esc(text)}</p>
+  openModal(\`<h3>⚠️ \${esc(title)}</h3><p style="color:var(--mu);margin-bottom:18px;font-size:13.5px">\${esc(text)}</p>
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">إلغاء</button>
       <button class="btn rd" id="cfYes">تأكيد التنفيذ</button>
-    </div>\`);
+    </div>\`, true);
   $('#cfYes').onclick = async () => { closeModal(); await onYes(); };
 }
 
@@ -2711,7 +3131,9 @@ function enterApp(actor){
   ACTOR = actor;
   $('#loginView').classList.add('hidden');
   $('#appView').classList.remove('hidden');
-  $('#actorName').textContent = \`\${actor.name} \${actor.tgId ? \`(ID: \${actor.tgId})\` : ''}\`;
+  $('#actorName').textContent = actor.name || 'Admin';
+  $('#actorSub').textContent = actor.tgId ? \`ID: \${actor.tgId}\` : 'جلسة متصفح آمنة';
+  $('#actorAv').textContent = initialsOf(actor.name || 'AD');
   const roleMap = {owner:'مالك (Owner)', admin:'أدمن (Admin)', moderator:'مشرف (Moderator)', support:'دعم فني (Support)'};
   $('#actorRole').textContent = roleMap[actor.role] || actor.role;
   $$('.nav-btn').forEach(b => {
@@ -2746,24 +3168,45 @@ $('#logoutBtn').onclick = async () => {
   $('#appView').classList.add('hidden');
   $('#loginView').classList.remove('hidden');
 };
-$('#menuBtn').onclick = () => $('#sidebar').classList.toggle('open');
+function toggleSidebar(force){
+  const open = force !== undefined ? force : !$('#sidebar').classList.contains('open');
+  $('#sidebar').classList.toggle('open', open);
+  $('#sideBackdrop').classList.toggle('show', open);
+}
+$('#menuBtn').onclick = () => toggleSidebar();
+$('#sideBackdrop').onclick = () => toggleSidebar(false);
 $('#refreshBtn').onclick = () => loadTab(CUR_TAB);
 $$('.nav-btn').forEach(b => b.onclick = () => {
-  $('#sidebar').classList.remove('open');
+  toggleSidebar(false);
   loadTab(b.dataset.tab);
 });
 
+$('#globalSearch').addEventListener('keydown', e => {
+  if(e.key !== 'Enter') return;
+  const val = e.target.value.trim();
+  if(!val || !can('users.view')) return;
+  if(/^\\d{5,}$/.test(val)){
+    openUser(Number(val));
+    return;
+  }
+  uState.q = val;
+  uState.filter = 'all';
+  uState.page = 1;
+  loadTab('users');
+});
+
 const TITLES = {
-  stats:'الإحصائيات الشاملة', users:'إدارة المستخدمين', tasks:'المهام', ads:'إدارة الإعلانات (AdsGram وMonetag)', interstitial:'الإعلانات المنبثقة Interstitial',
+  stats:'الإحصائيات الشاملة', users:'المستخدمون والحسابات', tasks:'إدارة المهام',
+  ads:'إدارة الإعلانات (AdsGram وMonetag)', interstitial:'الإعلانات المنبثقة Interstitial',
   withdrawals:'إدارة السحوبات', referrals:'نظام الإحالات', settings:'الإعدادات العامة والصيانة',
-  notify:'الإشعارات والرسائل الجماعية', admins:'الأدمن والصلاحيات (المالك)', audit:'سجل التدقيق الإداري',
+  notify:'الإشعارات والرسائل الجماعية', admins:'الأدمن والصلاحيات', audit:'سجل التدقيق الإداري',
 };
 
 async function loadTab(tab){
   CUR_TAB = tab;
   $$('.nav-btn').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   $('#pageTitle').textContent = TITLES[tab] || tab;
-  $('#content').innerHTML = '<div class="card">جارٍ التحميل…</div>';
+  $('#content').innerHTML = '<div class="card empty">جارٍ تحميل البيانات…</div>';
   try{
     if(tab==='stats') await renderStats();
     else if(tab==='users') await renderUsers();
@@ -2784,24 +3227,81 @@ async function loadTab(tab){
 /* ═══ 1. Stats ═══ */
 async function renderStats(){
   const {stats:s} = await api('stats.overview');
+  const wdTotal = Math.max(1, (s.withdrawals.paidAmount || 0) + (s.withdrawals.pendingAmount || 0) + (s.withdrawals.rejectedAmount || 0));
+  const pctPaid = Math.round(((s.withdrawals.paidAmount || 0) / wdTotal) * 100);
+  const pctPend = Math.round(((s.withdrawals.pendingAmount || 0) / wdTotal) * 100);
+  const pctRej = Math.max(0, 100 - pctPaid - pctPend);
   $('#content').innerHTML = \`
-    <div class="grid g4" style="margin-bottom:14px">
-      <div class="card kpi"><small>إجمالي المستخدمين</small><b>\${s.users}</b><span>جدد اليوم: \${s.newToday} · محظورون: \${s.banned}</span></div>
-      <div class="card kpi em"><small>مجموع الأرصدة</small><b class="ltr">\${money(s.totalBalance)}</b><span>إجمالي الأرباح: \${money(s.totalEarned)}</span></div>
-      <div class="card kpi bl"><small>المهام المكتملة</small><b>\${s.completedTasks}</b><span>مهام نشطة: \${s.activeTasks}/\${s.totalTasks} · إعلانات اليوم: \${s.adsToday}</span></div>
-      <div class="card kpi rd"><small>سحوبات معلّقة</small><b>\${s.withdrawals.pendingCount}</b><span>\${money(s.withdrawals.pendingAmount)} · مدفوع: \${money(s.withdrawals.paidAmount)}</span></div>
+    <div class="grid g4" style="margin-bottom:16px">
+      <div class="card kpi">
+        <div class="kpi-top"><small>إجمالي المستخدمين</small><div class="kpi-ic">👥</div></div>
+        <b class="num">\${s.users}</b>
+        <span>جدد اليوم: +\${s.newToday} · محظورون: \${s.banned}</span>
+      </div>
+      <div class="card kpi em">
+        <div class="kpi-top"><small>مجموع الأرصدة</small><div class="kpi-ic">💎</div></div>
+        <b class="ltr num">\${money(s.totalBalance)}</b>
+        <span>إجمالي الأرباح: \${money(s.totalEarned)}</span>
+      </div>
+      <div class="card kpi bl">
+        <div class="kpi-top"><small>المهام المكتملة</small><div class="kpi-ic">🎯</div></div>
+        <b class="num">\${s.completedTasks}</b>
+        <span>مهام نشطة: \${s.activeTasks}/\${s.totalTasks} · إعلانات اليوم: \${s.adsToday}</span>
+      </div>
+      <div class="card kpi rd">
+        <div class="kpi-top"><small>سحوبات معلّقة</small><div class="kpi-ic">💸</div></div>
+        <b class="num">\${s.withdrawals.pendingCount}</b>
+        <span>معلّق: \${money(s.withdrawals.pendingAmount)} · مدفوع: \${money(s.withdrawals.paidAmount)}</span>
+      </div>
     </div>
-    <div class="grid g3" style="margin-bottom:14px">
-      <div class="card kpi"><small>⛏️ المعدّنون النشطون</small><b>\${s.mining.activeCount}</b><span>أموال التعدين: \${money(s.mining.principalTotal)}</span></div>
-      <div class="card kpi em"><small>💎 أرباح التعدين الصافية</small><b class="ltr">\${money(s.mining.netProfit)}</b><span>جارية الآن: +\${money(s.mining.pendingProfit)}</span></div>
+
+    <div class="grid g3" style="margin-bottom:16px">
+      <div class="card kpi">
+        <div class="kpi-top"><small>المعدّنون النشطون</small><div class="kpi-ic">⛏️</div></div>
+        <b class="num">\${s.mining.activeCount}</b>
+        <span>أموال التعدين: \${money(s.mining.principalTotal)}</span>
+      </div>
+      <div class="card kpi em">
+        <div class="kpi-top"><small>أرباح التعدين الصافية</small><div class="kpi-ic">📈</div></div>
+        <b class="ltr num">\${money(s.mining.netProfit)}</b>
+        <span>جارية الآن: +\${money(s.mining.pendingProfit)}</span>
+      </div>
+      <div class="card">
+        <div class="card-hd" style="margin-bottom:6px"><h3 style="font-size:13.5px">📊 توزيع السحوبات</h3><span class="pill warn">\${s.withdrawals.pendingCount} معلّق</span></div>
+        <div class="bar-track">
+          <div class="bar-seg" style="width:\${pctPaid}%;background:var(--em)"></div>
+          <div class="bar-seg" style="width:\${pctPend}%;background:var(--gold)"></div>
+          <div class="bar-seg" style="width:\${pctRej}%;background:var(--rd)"></div>
+        </div>
+        <div class="bar-legend">
+          <span><i style="background:var(--em)"></i>مدفوع \${money(s.withdrawals.paidAmount)}</span>
+          <span><i style="background:var(--gold)"></i>معلّق \${money(s.withdrawals.pendingAmount)}</span>
+          <span><i style="background:var(--rd)"></i>مرفوض \${money(s.withdrawals.rejectedAmount)}</span>
+        </div>
+      </div>
     </div>
+
     <div class="grid g2">
-      <div class="card"><h3 style="margin-bottom:10px">🏆 أعلى المستخدمين رصيدًا</h3><div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>ID</th><th>الرصيد</th></tr></thead><tbody>
-        \${s.topBalance.map(u=>\`<tr><td>\${esc(u.name)}</td><td class="ltr">\${u.id}</td><td class="ltr" style="color:var(--gold);font-weight:800">\${money(u.balance)}</td></tr>\`).join('')||'<tr><td colspan="3">لا يوجد</td></tr>'}
-      </tbody></table></div></div>
-      <div class="card"><h3 style="margin-bottom:10px">🤝 أعلى المستخدمين إحالات</h3><div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>الإحالات</th><th>أرباح الإحالة</th></tr></thead><tbody>
-        \${s.topReferrals.map(u=>\`<tr><td>\${esc(u.name)}</td><td><b>\${u.count}</b></td><td class="ltr" style="color:var(--em)">\${money(u.earned)}</td></tr>\`).join('')||'<tr><td colspan="3">لا يوجد</td></tr>'}
-      </tbody></table></div></div>
+      <div class="card">
+        <div class="card-hd"><h3>🏆 أعلى المستخدمين رصيدًا</h3><span class="pill warn">أفضل 10</span></div>
+        <div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>ID</th><th>الرصيد</th></tr></thead><tbody>
+          \${s.topBalance.map((u,i)=>\`<tr class="clickable" onclick="openUser(\${u.id})">
+            <td><div class="u-cell"><span class="rank-badge \${i<3?'rank-'+(i+1):''}">\${i+1}</span>\${avatarHtml(u,'sm')}<div class="u-info"><span class="u-name">\${esc(u.name)}</span><span class="u-sub">\${u.username?'@'+esc(u.username):'—'}</span></div></div></td>
+            <td class="ltr num">\${u.id}</td>
+            <td class="ltr num" style="color:var(--gold);font-weight:900">\${money(u.balance)}</td>
+          </tr>\`).join('')||'<tr><td colspan="3" class="empty">لا يوجد</td></tr>'}
+        </tbody></table></div>
+      </div>
+      <div class="card">
+        <div class="card-hd"><h3>🤝 أعلى المستخدمين إحالات</h3><span class="pill ok">أفضل 10</span></div>
+        <div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>الإحالات</th><th>أرباح الإحالة</th></tr></thead><tbody>
+          \${s.topReferrals.map((u,i)=>\`<tr class="clickable" onclick="openUser(\${u.id})">
+            <td><div class="u-cell"><span class="rank-badge \${i<3?'rank-'+(i+1):''}">\${i+1}</span>\${avatarHtml(u,'sm')}<div class="u-info"><span class="u-name">\${esc(u.name)}</span><span class="u-sub">\${u.username?'@'+esc(u.username):'ID: '+u.id}</span></div></div></td>
+            <td><b class="num">\${u.count}</b></td>
+            <td class="ltr num" style="color:var(--em);font-weight:800">\${money(u.earned)}</td>
+          </tr>\`).join('')||'<tr><td colspan="3" class="empty">لا يوجد</td></tr>'}
+        </tbody></table></div>
+      </div>
     </div>\`;
 }
 
@@ -2809,18 +3309,15 @@ async function renderStats(){
 let uState = {q:'', filter:'all', sort:'new', page:1};
 async function renderUsers(){
   const res = await api('users.list', uState);
+  const filters = [['all','الكل'],['active','نشطون 24س'],['rich','رصيد ≥ $5'],['mining','المعدّنون'],['banned','المحظورون']];
   $('#content').innerHTML = \`
-    <div class="card" style="margin-bottom:14px">
+    <div class="card" style="margin-bottom:16px">
+      <div class="chips">
+        \${filters.map(([k,l])=>\`<button class="chip \${uState.filter===k?'on':''}" onclick="uState.filter='\${k}';uState.page=1;renderUsers()">\${l}</button>\`).join('')}
+      </div>
       <div class="row">
-        <input id="uQ" class="in" style="flex:1;min-width:190px" placeholder="بحث بالاسم أو ID أو اسم المستخدم…" value="\${esc(uState.q)}"/>
-        <select id="uF" class="in" style="width:160px">
-          <option value="all" \${uState.filter==='all'?'selected':''}>الكل</option>
-          <option value="active" \${uState.filter==='active'?'selected':''}>نشطون (24س)</option>
-          <option value="rich" \${uState.filter==='rich'?'selected':''}>رصيد ≥ $5</option>
-          <option value="mining" \${uState.filter==='mining'?'selected':''}>المعدّنون</option>
-          <option value="banned" \${uState.filter==='banned'?'selected':''}>المحظورون</option>
-        </select>
-        <select id="uS" class="in" style="width:165px">
+        <input id="uQ" class="in" style="flex:1;min-width:200px" placeholder="بحث بالاسم أو ID أو اسم المستخدم…" value="\${esc(uState.q)}"/>
+        <select id="uS" class="in" style="width:175px">
           <option value="new" \${uState.sort==='new'?'selected':''}>الأحدث أولًا</option>
           <option value="high" \${uState.sort==='high'?'selected':''}>الأكثر رصيدًا</option>
           <option value="friends" \${uState.sort==='friends'?'selected':''}>الأكثر دعوة</option>
@@ -2833,107 +3330,204 @@ async function renderUsers(){
       </div>
     </div>
     <div class="card">
+      <div class="card-hd">
+        <h3>👥 قائمة الحسابات</h3>
+        <span class="pill bl">الإجمالي: \${res.total}</span>
+      </div>
       <div class="tbl-wrap"><table>
-        <thead><tr><th>المستخدم</th><th>ID</th><th>الرصيد</th><th>النقاط</th><th>الإعلانات</th><th>الإحالات</th><th>الحالة</th><th>إجراء</th></tr></thead>
+        <thead><tr><th>المستخدم</th><th>ID</th><th>الرصيد</th><th>النقاط</th><th>الإعلانات</th><th>الإحالات</th><th>آخر ظهور</th><th>الحالة</th><th>إجراء</th></tr></thead>
         <tbody>
           \${res.users.map(u=>\`<tr>
-            <td><b>\${esc(u.name)}</b><br><small style="color:var(--mu)">\${u.username?'@'+esc(u.username):''}</small></td>
-            <td class="ltr">\${u.id}</td>
-            <td class="ltr" style="color:var(--gold);font-weight:800">\${money(u.balance)}</td>
-            <td>\${u.points}</td>
-            <td>\${u.adsTotal}</td>
-            <td>\${u.friends}</td>
+            <td><div class="u-cell">\${avatarHtml(u,'md')}<div class="u-info"><span class="u-name">\${esc(u.name)}</span><span class="u-sub">\${u.username?'@'+esc(u.username):'بدون معرف'}</span></div></div></td>
+            <td><span class="copy-id ltr num" onclick="copyText('\${u.id}','تم نسخ المعرّف')">\${u.id}</span></td>
+            <td class="ltr num" style="color:var(--gold);font-weight:900">\${money(u.balance)}</td>
+            <td class="num">\${u.points}</td>
+            <td class="num">\${u.adsTotal}</td>
+            <td class="num">\${u.friends}</td>
+            <td style="font-size:12px;color:var(--mu);white-space:nowrap">\${relTime(u.lastSeen)}</td>
             <td>\${u.banned?'<span class="pill bad">محظور</span>':'<span class="pill ok">نشط</span>'}</td>
             <td><button class="btn sm bl" onclick="openUser(\${u.id})">إدارة</button></td>
-          </tr>\`).join('')||'<tr><td colspan="8">لا توجد نتائج</td></tr>'}
+          </tr>\`).join('')||'<tr><td colspan="9" class="empty">لا توجد نتائج مطابقة</td></tr>'}
         </tbody>
       </table></div>
-      <div class="row" style="justify-content:space-between;margin-top:12px">
-        <small style="color:var(--mu)">الإجمالي: \${res.total} · صفحة \${res.page} من \${res.pages}</small>
+      <div class="row" style="justify-content:space-between;margin-top:14px">
+        <small style="color:var(--mu)">صفحة \${res.page} من \${res.pages} · إجمالي \${res.total} حساب</small>
         <div class="row">
           \${res.page>1?\`<button class="btn sm" onclick="uState.page--;renderUsers()">السابق</button>\`:''}
           \${res.page<res.pages?\`<button class="btn sm" onclick="uState.page++;renderUsers()">التالي</button>\`:''}
         </div>
       </div>
     </div>\`;
-  $('#uGo').onclick = () => { uState.q = $('#uQ').value.trim(); uState.filter = $('#uF').value; uState.sort = $('#uS').value; uState.page = 1; renderUsers(); }; $('#uS').onchange = () => { uState.sort = $('#uS').value; uState.page = 1; renderUsers(); };
+  const doSearch = () => { uState.q = $('#uQ').value.trim(); uState.sort = $('#uS').value; uState.page = 1; renderUsers(); };
+  $('#uGo').onclick = doSearch;
+  $('#uS').onchange = doSearch;
+  $('#uQ').onkeydown = e => { if(e.key === 'Enter') doSearch(); };
 }
 
-window.openUser = async function(uid){
+window._userModalTab = 'overview';
+window._userModalData = null;
+
+window.openUser = async function(uid, tab='overview'){
   try{
     const {user:u} = await api('users.get', {id:uid});
-    openModal(\`
-      <h3>👤 ملف المستخدم #\${u.id} — \${esc(u.name)}</h3>
-      <div class="grid g2" style="margin-bottom:14px">
-        <div class="card">الرصيد: <b class="ltr" style="color:var(--gold)">\${money(u.balance)}</b><br>النقاط: <b>\${u.points}</b><br>الإعلانات: <b>\${u.adsTotal}</b> (اليوم \${u.adsToday})</div>
-        <div class="card">الإحالات: <b>\${u.friendsCount}</b><br>المهام: <b>\${u.completed}</b><br>الحالة: \${u.banned?'<span class="pill bad">محظور</span>':'<span class="pill ok">نشط</span>'}</div>
+    window._userModalData = u;
+    window._userModalTab = tab;
+    renderUserModal();
+  }catch(e){ toast(e.message, true); }
+};
+
+window.switchUserModalTab = (tab) => {
+  window._userModalTab = tab;
+  renderUserModal();
+};
+
+function renderUserModal(){
+  const u = window._userModalData;
+  if(!u) return;
+  const tab = window._userModalTab;
+  let body = '';
+  if(tab === 'overview'){
+    body = \`
+      <div class="grid g4" style="margin-bottom:14px;gap:10px">
+        <div class="card" style="padding:12px"><small style="color:var(--mu);font-size:11px">الرصيد</small><b class="ltr num" style="display:block;font-size:17px;color:var(--gold)">\${money(u.balance)}</b></div>
+        <div class="card" style="padding:12px"><small style="color:var(--mu);font-size:11px">النقاط</small><b class="num" style="display:block;font-size:17px">\${u.points}</b></div>
+        <div class="card" style="padding:12px"><small style="color:var(--mu);font-size:11px">الإعلانات</small><b class="num" style="display:block;font-size:17px;color:var(--bl)">\${u.adsTotal} <small style="font-size:11px;color:var(--mu)">(\${u.adsToday} اليوم)</small></b></div>
+        <div class="card" style="padding:12px"><small style="color:var(--mu);font-size:11px">المهام والإحالات</small><b class="num" style="display:block;font-size:17px;color:var(--em)">\${u.completed} / \${u.friendsCount}</b></div>
+      </div>
+      <div class="card" style="margin-bottom:12px;padding:12px 14px;font-size:12.5px;color:var(--mu)">
+        <div class="row" style="justify-content:space-between">
+          <span>انضم: <b style="color:var(--tx)">\${dt(u.joinedAt)}</b></span>
+          <span>آخر ظهور: <b style="color:var(--tx)">\${relTime(u.lastSeen)}</b></span>
+          \${u.lastIp ? \`<span>IP: <b class="ltr" style="color:var(--tx)">\${esc(u.lastIp)}</b></span>\` : ''}
+          \${u.invitedBy ? \`<span>دعاه: <button class="copy-id" onclick="openUser(\${u.invitedBy})">\${esc(u.inviterName||'#'+u.invitedBy)}</button></span>\` : ''}
+        </div>
+        \${u.banReason ? \`<div style="margin-top:8px;color:#fca5a5">سبب الحظر: <b>\${esc(u.banReason)}</b></div>\` : ''}
       </div>
       \${can('users.balance')?\`<div class="card" style="margin-bottom:12px">
-        <b>💰 تعديل الرصيد أو النقاط (مع سبب مسجّل)</b>
-        <div class="row" style="margin-top:8px">
-          <select id="bKind" class="in" style="width:110px"><option value="balance">رصيد $</option><option value="points">نقاط</option></select>
-          <input id="bAmt" class="in ltr" style="width:110px" type="number" step="0.01" placeholder="+10 / -5"/>
-          <input id="bRes" class="in" style="flex:1" placeholder="السبب (إلزامي)"/>
+        <b style="font-size:13.5px">💰 تعديل الرصيد أو النقاط (مع سبب مسجّل)</b>
+        <div class="row" style="margin-top:10px">
+          <select id="bKind" class="in" style="width:115px"><option value="balance">رصيد $</option><option value="points">نقاط</option></select>
+          <input id="bAmt" class="in ltr" style="width:115px" type="number" step="0.01" placeholder="+10 / -5"/>
+          <input id="bRes" class="in" style="flex:1;min-width:140px" placeholder="السبب (إلزامي)"/>
           <button class="btn pri sm" onclick="doBal(\${u.id})">تطبيق</button>
         </div>
       </div>\`:''}
       \${can('users.edit')?\`<div class="card" style="margin-bottom:12px">
-        <b>✏️ تعديل بيانات المستخدم</b>
-        <div class="grid g2" style="margin-top:8px">
+        <b style="font-size:13.5px">✏️ تعديل بيانات المستخدم</b>
+        <div class="grid g2" style="margin-top:10px;gap:10px">
           <input id="eFn" class="in" value="\${esc(u.first_name)}" placeholder="الاسم الأول"/>
           <input id="eLn" class="in" value="\${esc(u.last_name)}" placeholder="الاسم الأخير"/>
         </div>
-        <input id="eNote" class="in" style="margin-top:8px" value="\${esc(u.adminNote)}" placeholder="ملاحظة إدارية"/>
-        <button class="btn sm bl" style="margin-top:8px" onclick="doEditUser(\${u.id})">حفظ البيانات</button>
+        <input id="eNote" class="in" style="margin-top:10px" value="\${esc(u.adminNote)}" placeholder="ملاحظة إدارية داخلية"/>
+        <button class="btn sm bl" style="margin-top:10px" onclick="doEditUser(\${u.id})">حفظ البيانات</button>
       </div>\`:''}
-      <div class="row" style="margin-bottom:12px">
+      <div class="row" style="margin-bottom:14px">
         \${can('users.ban')?\`<button class="btn sm \${u.banned?'em':'rd'}" onclick="doBan(\${u.id},\${!u.banned})">\${u.banned?'🔓 فك الحظر':'🚫 حظر المستخدم'}</button>\`:''}
         \${can('users.reset')?\`<button class="btn sm rd" onclick="doResetBal(\${u.id})">0️⃣ تصفير الرصيد</button>\`:''}
         \${can('*')?\`<button class="btn sm rd" onclick="doDeleteUser(\${u.id})">🗑️ حذف الحساب (تأكيد مزدوج)</button>\`:''}
+      </div>\`;
+  } else if(tab === 'activity'){
+    const wds = u.withdrawals || [];
+    const hist = u.history || [];
+    body = \`
+      <div class="card" style="margin-bottom:12px">
+        <h4 style="font-size:13.5px;margin-bottom:8px">💸 آخر السحوبات (\${wds.length})</h4>
+        <div class="tbl-wrap"><table><thead><tr><th>المبلغ</th><th>الطريقة</th><th>الحالة</th><th>التاريخ</th></tr></thead><tbody>
+          \${wds.map(w=>\`<tr>
+            <td class="ltr num" style="color:var(--gold);font-weight:800">\${money(w.amount)}</td>
+            <td>\${esc(w.method||'—')}<br><small class="ltr" style="color:var(--mu)">\${esc(w.address||'')}</small></td>
+            <td><span class="pill \${w.status==='pending'?'warn':w.status==='rejected'?'bad':'ok'}">\${esc(w.status)}</span></td>
+            <td style="white-space:nowrap">\${dt(w.at)}</td>
+          </tr>\`).join('')||'<tr><td colspan="4" class="empty">لا توجد سحوبات</td></tr>'}
+        </tbody></table></div>
       </div>
-      <div class="row" style="justify-content:flex-end"><button class="btn" onclick="closeModal()">إغلاق</button></div>
-    \`);
-  }catch(e){ toast(e.message, true); }
-};
+      <div class="card">
+        <h4 style="font-size:13.5px;margin-bottom:8px">📜 آخر العمليات (\${hist.length})</h4>
+        <div class="tbl-wrap"><table><thead><tr><th>النوع</th><th>المبلغ</th><th>التفاصيل</th><th>التاريخ</th></tr></thead><tbody>
+          \${hist.slice(0,20).map(h=>\`<tr>
+            <td><span class="pill bl">\${esc(h.type||'—')}</span></td>
+            <td class="ltr num" style="color:\${Number(h.amount)>=0?'var(--em)':'var(--rd)'};font-weight:800">\${Number(h.amount)>=0?'+':''}\${money(h.amount)}</td>
+            <td style="font-size:12px;color:var(--mu)">\${esc(h.ref||h.note||'—')}</td>
+            <td style="white-space:nowrap">\${dt(h.at)}</td>
+          </tr>\`).join('')||'<tr><td colspan="4" class="empty">لا توجد عمليات</td></tr>'}
+        </tbody></table></div>
+      </div>\`;
+  } else if(tab === 'friends'){
+    const fr = u.friends || [];
+    body = \`
+      <div class="card">
+        <h4 style="font-size:13.5px;margin-bottom:8px">🤝 الأصدقاء المُحالون (\${u.friendsCount}) · أرباح الإحالة: <span class="ltr" style="color:var(--em)">\${money(u.referralEarnings)}</span></h4>
+        <div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>ID</th><th>المهام</th><th>تاريخ الانضمام</th></tr></thead><tbody>
+          \${fr.map(f=>\`<tr class="clickable" onclick="openUser(\${f.id})">
+            <td><div class="u-cell">\${avatarHtml(f,'sm')}<div class="u-info"><span class="u-name">\${esc(f.name)}</span><span class="u-sub">\${f.username?'@'+esc(f.username):'—'}</span></div></div></td>
+            <td class="ltr num">\${f.id}</td>
+            <td class="num">\${f.completed}</td>
+            <td style="white-space:nowrap">\${dt(f.joinedAt)}</td>
+          </tr>\`).join('')||'<tr><td colspan="4" class="empty">لا توجد إحالات</td></tr>'}
+        </tbody></table></div>
+      </div>\`;
+  }
+  openModal(\`
+    <div class="u-hero">
+      \${avatarHtml(u, 'lg', true)}
+      <div class="u-hero-info">
+        <h3>\${esc(u.name)}</h3>
+        <div class="row" style="gap:6px">
+          <span class="copy-id ltr num" onclick="copyText('\${u.id}','تم نسخ المعرّف')">ID: \${u.id}</span>
+          \${u.username ? \`<a class="pill bl ltr" href="https://t.me/\${encodeURIComponent(u.username)}" target="_blank" rel="noopener">@\${esc(u.username)}</a>\` : ''}
+          \${u.banned ? '<span class="pill bad">محظور</span>' : '<span class="pill ok">نشط</span>'}
+        </div>
+      </div>
+      <button class="btn sm" onclick="previewAvatar(\${u.id},'\${esc(u.name).replace(/'/g,'&#39;')}','\${esc(u.username||'').replace(/'/g,'&#39;')}')">🔍 تكبير الصورة</button>
+    </div>
+    <div class="m-tabs">
+      <button class="m-tab \${tab==='overview'?'on':''}" onclick="switchUserModalTab('overview')">نظرة عامة وإجراءات</button>
+      <button class="m-tab \${tab==='activity'?'on':''}" onclick="switchUserModalTab('activity')">السحوبات والعمليات</button>
+      <button class="m-tab \${tab==='friends'?'on':''}" onclick="switchUserModalTab('friends')">الإحالات (\${u.friendsCount})</button>
+    </div>
+    \${body}
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn" onclick="closeModal()">إغلاق</button></div>
+  \`);
+}
 
 window.doBal = async (id) => {
   try{
     await api('users.balance', {id, kind:$('#bKind').value, amount:Number($('#bAmt').value), reason:$('#bRes').value.trim()});
-    toast('تم تعديل الرصيد وتسجيله في التدقيق'); openUser(id); renderUsers();
+    toast('تم تعديل الرصيد وتسجيله في التدقيق'); openUser(id); if(CUR_TAB==='users') renderUsers();
   }catch(e){ toast(e.message, true); }
 };
 window.doEditUser = async (id) => {
   try{
     await api('users.edit', {id, first_name:$('#eFn').value, last_name:$('#eLn').value, adminNote:$('#eNote').value});
-    toast('تم تحديث بيانات المستخدم'); openUser(id); renderUsers();
+    toast('تم تحديث بيانات المستخدم'); openUser(id); if(CUR_TAB==='users') renderUsers();
   }catch(e){ toast(e.message, true); }
 };
 window.doBan = (id, banned) => {
   const reason = banned ? prompt('اكتب سبب الحظر:') : 'فك حظر من لوحة المتصفح';
   if(banned && !reason) return;
   confirmDanger(banned?'تأكيد الحظر':'فك الحظر', \`هل تريد \${banned?'حظر':'فك حظر'} المستخدم #\${id}؟\`, async () => {
-    try{ await api('users.ban', {id, banned, reason}); toast('تم تحديث حالة الحظر'); renderUsers(); }
+    try{ await api('users.ban', {id, banned, reason}); toast('تم تحديث حالة الحظر'); if(CUR_TAB==='users') renderUsers(); }
     catch(e){ toast(e.message, true); }
   });
 };
 window.doResetBal = (id) => {
   confirmDanger('تصفير الرصيد', \`سيتم تصفير رصيد المستخدم #\${id} إلى $0.00.\`, async () => {
-    try{ await api('users.resetBalance', {id, reason:'تصفير من لوحة المتصفح'}); toast('تم تصفير الرصيد'); renderUsers(); }
+    try{ await api('users.resetBalance', {id, reason:'تصفير من لوحة المتصفح'}); toast('تم تصفير الرصيد'); if(CUR_TAB==='users') renderUsers(); }
     catch(e){ toast(e.message, true); }
   });
 };
 window.doDeleteUser = (id) => {
   openModal(\`<h3>🗑️ تأكيد مزدوج لحذف الحساب #\${id}</h3>
-    <p style="color:#fca5a5;margin-bottom:12px">هذا الإجراء نهائي ولا يمكن التراجع عنه. اكتب معرّف المستخدم <b>\${id}</b> للتأكيد:</p>
-    <input id="delIdIn" class="in ltr" placeholder="\${id}" style="margin-bottom:12px"/>
+    <p style="color:#fca5a5;margin-bottom:12px;font-size:13.5px">هذا الإجراء نهائي ولا يمكن التراجع عنه. اكتب معرّف المستخدم <b>\${id}</b> للتأكيد:</p>
+    <input id="delIdIn" class="in ltr" placeholder="\${id}" style="margin-bottom:14px"/>
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">إلغاء</button>
       <button class="btn rd" id="delFinal">حذف نهائي</button>
-    </div>\`);
+    </div>\`, true);
   $('#delFinal').onclick = async () => {
     try{
       await api('users.delete', {id, confirmId:$('#delIdIn').value.trim(), confirmDouble:true, reason:'حذف من المتصفح بتأكيد مزدوج'});
-      closeModal(); toast('تم حذف الحساب نهائيًا'); renderUsers();
+      closeModal(); toast('تم حذف الحساب نهائيًا'); if(CUR_TAB==='users') renderUsers();
     }catch(e){ toast(e.message, true); }
   };
 };
@@ -2943,35 +3537,38 @@ async function renderTasks(){
   const {tasks} = await api('tasks.list');
   window._tasksCache = tasks;
   $('#content').innerHTML = \`
-    \${can('tasks.manage')?\`<div class="row" style="margin-bottom:14px">
-      <button class="btn pri" onclick="editTaskModal(null,'normal')">➕ إضافة مهمة عادية</button>
-    </div>\`:''}
-    <div class="card"><div class="tbl-wrap"><table>
-      <thead><tr><th>العنوان</th><th>النوع</th><th>المكافأة</th><th>الحد اليومي</th><th>الدول</th><th>الحالة</th><th>إجراءات</th></tr></thead>
-      <tbody>
-        \${tasks.map(t=>\`<tr>
-          <td><b>\${esc(t.title)}</b></td>
-          <td><span class="pill bl">\${esc(t.type)}</span></td>
-          <td class="ltr" style="color:var(--gold);font-weight:800">\${money(t.reward)}</td>
-          <td>\${t.dailyLimit||'غير محدود'}</td>
-          <td class="ltr">\${esc((t.countries||['ALL']).join(','))}</td>
-          <td>\${t.active?'<span class="pill ok">مفعّلة</span>':'<span class="pill bad">متوقفة</span>'}</td>
-          <td><div class="row">
-            <button class="btn sm" onclick="toggleTask('\${t.id}')">\${t.active?'إيقاف':'تفعيل'}</button>
-            \${can('tasks.manage')?\`
-              <button class="btn sm" onclick="moveTask('\${t.id}','up')">↑</button>
-              <button class="btn sm" onclick="moveTask('\${t.id}','down')">↓</button>
-              <button class="btn sm bl" onclick="editTaskModal('\${t.id}')">تعديل</button>
-              <button class="btn sm rd" onclick="delTask('\${t.id}')">حذف</button>\`:''}
-          </div></td>
-        </tr>\`).join('')||'<tr><td colspan="7">لا توجد مهام</td></tr>'}
-      </tbody>
-    </table></div></div>\`;
+    <div class="card">
+      <div class="card-hd">
+        <h3>🎯 المهام الحالية (\${tasks.length})</h3>
+        \${can('tasks.manage')?\`<button class="btn pri sm" onclick="editTaskModal(null,'normal')">➕ إضافة مهمة</button>\`:''}
+      </div>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>العنوان</th><th>النوع</th><th>المكافأة</th><th>الحد اليومي</th><th>الدول</th><th>الحالة</th><th>إجراءات</th></tr></thead>
+        <tbody>
+          \${tasks.map(t=>\`<tr>
+            <td><b>\${esc(t.title)}</b></td>
+            <td><span class="pill bl">\${esc(t.type)}</span></td>
+            <td class="ltr num" style="color:var(--gold);font-weight:900">\${money(t.reward)}</td>
+            <td class="num">\${t.dailyLimit||'غير محدود'}</td>
+            <td class="ltr">\${esc((t.countries||['ALL']).join(','))}</td>
+            <td>\${t.active?'<span class="pill ok">مفعّلة</span>':'<span class="pill bad">متوقفة</span>'}</td>
+            <td><div class="row">
+              <button class="btn sm" onclick="toggleTask('\${t.id}')">\${t.active?'إيقاف':'تفعيل'}</button>
+              \${can('tasks.manage')?\`
+                <button class="btn sm" onclick="moveTask('\${t.id}','up')">↑</button>
+                <button class="btn sm" onclick="moveTask('\${t.id}','down')">↓</button>
+                <button class="btn sm bl" onclick="editTaskModal('\${t.id}')">تعديل</button>
+                <button class="btn sm rd" onclick="delTask('\${t.id}')">حذف</button>\`:''}
+            </div></td>
+          </tr>\`).join('')||'<tr><td colspan="7" class="empty">لا توجد مهام</td></tr>'}
+        </tbody>
+      </table></div>
+    </div>\`;
 }
 
 window.editTaskModal = (id, forcedType) => {
   const t = id ? (window._tasksCache||[]).find(x=>x.id===id) : {type:forcedType||'normal', reward:0.5, dailyLimit:0, countries:['ALL'], minutes:1, active:true};
-  openModal(\`<h3>\${id?'تعديل المهمة':'➕ إضافة مهمة'}</h3>
+  openModal(\`<h3>\${id?'✏️ تعديل المهمة':'➕ إضافة مهمة جديدة'}</h3>
     <div class="fld"><label>العنوان</label><input id="tTitle" class="in" value="\${esc(t.title||'')}"/></div>
     <div class="fld"><label>النوع</label><select id="tType" class="in"><option value="normal" \${t.type==='normal'?'selected':''}>عادية</option><option value="register" \${t.type==='register'?'selected':''}>تسجيل</option><option value="social" \${t.type==='social'?'selected':''}>اجتماعية</option></select></div>
     <div class="fld"><label>الرابط</label><input id="tUrl" class="in ltr" value="\${esc(t.url||'')}" placeholder="https://..."/></div>
@@ -2984,7 +3581,7 @@ window.editTaskModal = (id, forcedType) => {
     <div class="fld"><label>الوصف / خطوات التنفيذ</label><textarea id="tDesc" class="in">\${esc(t.description||'')}</textarea></div>
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">إلغاء</button>
-      <button class="btn pri" id="tSave">حفظ</button>
+      <button class="btn pri" id="tSave">حفظ المهمة</button>
     </div>\`);
   $('#tSave').onclick = async () => {
     try{
@@ -3014,22 +3611,22 @@ async function renderAds(){
     const st = data.stats || {};
     const isAg = key === 'adsgram';
     return \`<div class="card" style="border-color:\${accent}">
-      <div class="row" style="justify-content:space-between;margin-bottom:14px">
+      <div class="card-hd">
         <div>
-          <h3 style="font-size:17px;font-weight:800">\${title}</h3>
+          <h3 style="font-size:17px">\${title}</h3>
           <small style="color:var(--mu)">\${badge}</small>
         </div>
         <span class="pill \${s.enabled?'ok':'bad'}">\${s.enabled?'مفعّلة':'متوقفة'}</span>
       </div>
       <div class="grid g3" style="margin-bottom:14px">
-        <div class="card kpi"><small>إجمالي المشاهدات</small><b>\${st.totalViews||0}</b><span>اليوم: \${st.todayViews||0}</span></div>
-        <div class="card kpi bl"><small>الأشخاص بدون تكرار</small><b>\${st.uniqueUsers||0}</b><span>أشخاص اليوم: \${st.todayUniqueUsers||0}</span></div>
-        <div class="card kpi em"><small>مجموع المكافآت</small><b class="ltr">\${money(st.totalPaid||0)}</b><span>سعر الإعلان: \${money(s.reward||0)}</span></div>
+        <div class="card kpi"><small>إجمالي المشاهدات</small><b class="num">\${st.totalViews||0}</b><span>اليوم: \${st.todayViews||0}</span></div>
+        <div class="card kpi bl"><small>فريدون</small><b class="num">\${st.uniqueUsers||0}</b><span>اليوم: \${st.todayUniqueUsers||0}</span></div>
+        <div class="card kpi em"><small>المكافآت</small><b class="ltr num">\${money(st.totalPaid||0)}</b><span>السعر: \${money(s.reward||0)}</span></div>
       </div>
       <div class="grid g2" style="margin-bottom:12px">
         <label class="tog"><span>تفعيل الشبكة</span><input type="checkbox" id="\${key}_en" \${s.enabled?'checked':''}/></label>
-        <div class="fld" style="margin:0"><label>سعر الإعلان بالدولار ($)</label><input id="\${key}_rw" class="in ltr" type="number" step="0.001" value="\${s.reward??0.02}"/></div>
-        <div class="fld" style="margin:0"><label>الحد اليومي لكل مستخدم</label><input id="\${key}_lim" class="in ltr" type="number" value="\${s.dailyLimit??20}"/></div>
+        <div class="fld" style="margin:0"><label>سعر الإعلان ($)</label><input id="\${key}_rw" class="in ltr" type="number" step="0.001" value="\${s.reward??0.02}"/></div>
+        <div class="fld" style="margin:0"><label>الحد اليومي للمستخدم</label><input id="\${key}_lim" class="in ltr" type="number" value="\${s.dailyLimit??20}"/></div>
         <div class="fld" style="margin:0"><label>المدة الفاصلة (ثانية)</label><input id="\${key}_cd" class="in ltr" type="number" value="\${s.cooldown??30}"/></div>
         \${isAg
           ? \`<div class="fld" style="margin:0;grid-column:1/-1"><label>AdsGram Block ID</label><input id="\${key}_bid" class="in ltr" value="\${esc(s.blockId||'67496')}"/></div>\`
@@ -3037,22 +3634,21 @@ async function renderAds(){
              <div class="fld" style="margin:0"><label>مدة الإعلان (ثانية)</label><input id="\${key}_dur" class="in ltr" type="number" value="\${s.duration??15}"/></div>\`
         }
       </div>
-      \${can('settings.manage')?\`<button class="btn pri" style="width:100%;margin-bottom:14px" onclick="saveAdsNet('\${key}')">حفظ إعدادات \${title}</button>\`:''}
-      <h4 style="font-size:13.5px;margin-bottom:8px;color:var(--mu)">آخر المشاهدات المكتملة</h4>
+      \${can('settings.manage')?\`<button class="btn pri" style="width:100%;margin-bottom:16px" onclick="saveAdsNet('\${key}')">حفظ إعدادات \${title}</button>\`:''}
+      <h4 style="font-size:13px;margin-bottom:8px;color:var(--mu)">آخر المشاهدات المكتملة</h4>
       <div class="tbl-wrap"><table>
-        <thead><tr><th>المستخدم</th><th>ID</th><th>المبلغ</th><th>الوقت</th></tr></thead>
-        <tbody>\${(st.recentViews||[]).slice(0,10).map(v=>\`<tr>
-          <td><b>\${esc(v.userName||'—')}</b></td>
-          <td class="ltr">\${v.uid}</td>
-          <td class="ltr" style="color:var(--em);font-weight:800">+\${money(v.amount)}</td>
-          <td style="white-space:nowrap">\${dt(v.at)}</td>
-        </tr>\`).join('')||'<tr><td colspan="4" style="color:var(--mu)">لا توجد مشاهدات بعد</td></tr>'}</tbody>
+        <thead><tr><th>المستخدم</th><th>المبلغ</th><th>الوقت</th></tr></thead>
+        <tbody>\${(st.recentViews||[]).slice(0,10).map(v=>\`<tr class="clickable" onclick="openUser(\${v.uid})">
+          <td><div class="u-cell">\${avatarHtml({id:v.uid, name:v.userName||'#'+v.uid},'sm')}<div class="u-info"><span class="u-name">\${esc(v.userName||'—')}</span><span class="u-sub ltr">\${v.uid}</span></div></div></td>
+          <td class="ltr num" style="color:var(--em);font-weight:800">+\${money(v.amount)}</td>
+          <td style="white-space:nowrap;font-size:12px;color:var(--mu)">\${dt(v.at)}</td>
+        </tr>\`).join('')||'<tr><td colspan="3" class="empty">لا توجد مشاهدات بعد</td></tr>'}</tbody>
       </table></div>
     </div>\`;
   };
   $('#content').innerHTML = \`<div class="grid g2">
-    \${card('adsgram','AdsGram','تظهر كمهمة داخل قسم المهام','rgba(16,185,129,.35)',d.adsgram)}
-    \${card('monetag','Monetag','تظهر في قسم الإعلانات الحالي','rgba(251,191,36,.35)',d.monetag)}
+    \${card('adsgram','AdsGram','تظهر كمهمة داخل قسم المهام','rgba(16,185,129,.3)',d.adsgram)}
+    \${card('monetag','Monetag','تظهر في قسم الإعلانات الحالي','rgba(245,196,81,.3)',d.monetag)}
   </div>\`;
 }
 window.saveAdsNet = async (net) => {
@@ -3077,13 +3673,13 @@ async function renderInterstitial(){
   if(CUR_TAB !== 'interstitial') return;
   const s = d.settings, st = d.stats;
   const num = (id, label, val, min) => \`<div class="fld" style="margin:0"><label>\${label}</label><input id="\${id}" class="in ltr" type="number" min="\${min}" step="1" value="\${val}"/></div>\`;
-  const kpi = (label, val, cls) => \`<div class="card kpi \${cls}"><small>\${label}</small><b>\${val}</b></div>\`;
+  const kpi = (label, val, cls) => \`<div class="card kpi \${cls}"><small>\${label}</small><b class="num">\${val}</b></div>\`;
   $('#content').innerHTML = \`
-    <div class="grid g4" style="margin-bottom:14px">
+    <div class="grid g4" style="margin-bottom:16px">
       \${kpi('إجمالي المشاهدات', st.totalViews, '')}\${kpi('مشاهدات اليوم', st.todayViews, 'em')}
       \${kpi('المشاهدون الفريدون', st.uniqueUsers, 'bl')}\${kpi('الفريدون اليوم', st.todayUniqueUsers, 'vi')}
     </div>
-    <div class="card" style="margin-bottom:14px">
+    <div class="card" style="margin-bottom:16px">
       <div class="grid g2" style="margin-bottom:12px">
         <label class="tog"><span>تفعيل الإعلان المنبثق</span><input type="checkbox" id="in_en" \${s.interstitialEnabled?'checked':''}/></label>
         <div class="fld" style="margin:0"><label>Block ID</label><input id="in_bid" class="in ltr" value="\${esc(s.interstitialBlockId)}"/></div>
@@ -3091,20 +3687,26 @@ async function renderInterstitial(){
         \${num('in_cd','الفاصل بين إعلانين (ثانية، 120 على الأقل)', s.interstitialCooldownSec, 120)}
         \${num('in_fd','المهلة بعد فتح التطبيق (ثانية)', s.interstitialFirstDelaySec, 0)}
       </div>
-      <small style="color:var(--mu);display:block;margin-bottom:10px">بلا أي مكافأة أو رصيد للمستخدم.</small>
+      <small style="color:var(--mu);display:block;margin-bottom:12px">بلا أي مكافأة أو رصيد للمستخدم.</small>
       \${can('settings.manage')?'<button class="btn pri" style="width:100%" onclick="saveInter()">حفظ الإعدادات</button>':''}
     </div>
-    <div class="card" style="margin-bottom:14px">
-      <h3 style="margin-bottom:10px">آخر 50 مشاهدة</h3>
-      <div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>ID</th><th>الوقت</th><th>القسم / الزر</th></tr></thead><tbody>
-        \${st.recentViews.map(v=>\`<tr><td><b>\${esc(v.userName)}</b></td><td class="ltr">\${esc(v.uid)}</td><td style="white-space:nowrap">\${dt(v.at)}</td><td>\${esc(v.source||'—')}</td></tr>\`).join('')||'<tr><td colspan="4" style="color:var(--mu)">لا توجد مشاهدات بعد</td></tr>'}
-      </tbody></table></div>
-    </div>
-    <div class="card">
-      <h3 style="margin-bottom:10px">آخر 14 يومًا</h3>
-      <div class="tbl-wrap"><table><thead><tr><th>اليوم</th><th>المشاهدات</th><th>المشاهدون الفريدون</th></tr></thead><tbody>
-        \${st.daily.map(x=>\`<tr><td class="ltr">\${x.day}</td><td><b>\${x.views}</b></td><td>\${x.uniqueUsers}</td></tr>\`).join('')}
-      </tbody></table></div>
+    <div class="grid g2">
+      <div class="card">
+        <div class="card-hd"><h3>آخر 50 مشاهدة</h3></div>
+        <div class="tbl-wrap"><table><thead><tr><th>المستخدم</th><th>الوقت</th><th>القسم</th></tr></thead><tbody>
+          \${st.recentViews.map(v=>\`<tr class="clickable" onclick="openUser(\${v.uid})">
+            <td><div class="u-cell">\${avatarHtml({id:v.uid, name:v.userName||'#'+v.uid},'sm')}<div class="u-info"><span class="u-name">\${esc(v.userName)}</span><span class="u-sub ltr">\${esc(v.uid)}</span></div></div></td>
+            <td style="white-space:nowrap;font-size:12px">\${dt(v.at)}</td>
+            <td><span class="pill bl">\${esc(v.source||'—')}</span></td>
+          </tr>\`).join('')||'<tr><td colspan="3" class="empty">لا توجد مشاهدات بعد</td></tr>'}
+        </tbody></table></div>
+      </div>
+      <div class="card">
+        <div class="card-hd"><h3>آخر 14 يومًا</h3></div>
+        <div class="tbl-wrap"><table><thead><tr><th>اليوم</th><th>المشاهدات</th><th>الفريدون</th></tr></thead><tbody>
+          \${st.daily.map(x=>\`<tr><td class="ltr">\${x.day}</td><td><b class="num">\${x.views}</b></td><td class="num">\${x.uniqueUsers}</td></tr>\`).join('')}
+        </tbody></table></div>
+      </div>
     </div>\`;
 }
 window.saveInter = async () => {
@@ -3126,23 +3728,23 @@ let wTab = 'pending';
 async function renderWithdrawals(){
   const {withdrawals} = await api('withdrawals.list', {status:wTab});
   $('#content').innerHTML = \`
-    <div class="row" style="margin-bottom:14px">
-      \${[['pending','⏳ المعلقة'],['approved','✅ المقبولة'],['rejected','❌ المرفوضة'],['all','الكل']].map(([k,l])=>\`<button class="btn \${wTab===k?'pri':''}" onclick="wTab='\${k}';renderWithdrawals()">\${l}</button>\`).join('')}
+    <div class="chips">
+      \${[['pending','⏳ المعلقة'],['approved','✅ المقبولة'],['rejected','❌ المرفوضة'],['all','الكل']].map(([k,l])=>\`<button class="chip \${wTab===k?'on':''}" onclick="wTab='\${k}';renderWithdrawals()">\${l}</button>\`).join('')}
     </div>
     <div class="card"><div class="tbl-wrap"><table>
       <thead><tr><th>المستخدم</th><th>المبلغ</th><th>الطريقة والعنوان</th><th>التاريخ</th><th>الحالة</th><th>إجراء</th></tr></thead>
       <tbody>
         \${withdrawals.map(w=>\`<tr>
-          <td><b>\${esc(w.userName||'#'+w.userId)}</b><br><small class="ltr">\${w.userId}</small></td>
-          <td class="ltr" style="color:var(--gold);font-weight:800">\${money(w.amount)}</td>
-          <td><b>\${esc(w.method)}</b><br><small class="ltr">\${esc(w.address||'')}</small></td>
-          <td>\${dt(w.at)}</td>
+          <td><div class="u-cell clickable" onclick="openUser(\${w.userId})">\${avatarHtml({id:w.userId, name:w.userName||'#'+w.userId, username:w.username},'sm')}<div class="u-info"><span class="u-name">\${esc(w.userName||'#'+w.userId)}</span><span class="u-sub ltr">\${w.userId}</span></div></div></td>
+          <td class="ltr num" style="color:var(--gold);font-weight:900">\${money(w.amount)}</td>
+          <td><b>\${esc(w.method)}</b><br><small class="ltr" style="color:var(--mu)">\${esc(w.address||'')}</small></td>
+          <td style="white-space:nowrap;font-size:12px">\${dt(w.at)}</td>
           <td><span class="pill \${w.status==='pending'?'warn':w.status==='rejected'?'bad':'ok'}">\${esc(w.status)}</span>\${w.note?\`<br><small style="color:var(--mu)">\${esc(w.note)}</small>\`:''}</td>
           <td>\${w.status==='pending'&&can('withdrawals.decide')?\`<div class="row">
             <button class="btn sm em" onclick="decideWd('\${w.id}','approve')">قبول</button>
             <button class="btn sm rd" onclick="decideWd('\${w.id}','reject')">رفض + إرجاع</button>
           </div>\`:'—'}</td>
-        </tr>\`).join('')||'<tr><td colspan="6">لا توجد طلبات</td></tr>'}
+        </tr>\`).join('')||'<tr><td colspan="6" class="empty">لا توجد طلبات</td></tr>'}
       </tbody>
     </table></div></div>\`;
 }
@@ -3159,21 +3761,26 @@ window.decideWd = (id, decision) => {
 async function renderReferrals(){
   const r = await api('referrals.overview');
   $('#content').innerHTML = \`
-    <div class="grid g3" style="margin-bottom:14px">
-      <div class="card kpi"><small>إجمالي المُحالين</small><b>\${r.totalInvited}</b></div>
-      <div class="card kpi em"><small>مكافأة الإحالة الثابتة</small><b class="ltr">\${money(r.referralReward)}</b></div>
-      <div class="card kpi bl"><small>نسبة عمولة الإحالة</small><b class="ltr">\${r.referralCommissionPct}%</b></div>
+    <div class="grid g3" style="margin-bottom:16px">
+      <div class="card kpi"><div class="kpi-top"><small>إجمالي المُحالين</small><div class="kpi-ic">🤝</div></div><b class="num">\${r.totalInvited}</b></div>
+      <div class="card kpi em"><div class="kpi-top"><small>مكافأة الإحالة الثابتة</small><div class="kpi-ic">🎁</div></div><b class="ltr num">\${money(r.referralReward)}</b></div>
+      <div class="card kpi bl"><div class="kpi-top"><small>نسبة عمولة الإحالة</small><div class="kpi-ic">💫</div></div><b class="ltr num">\${r.referralCommissionPct}%</b></div>
     </div>
-    \${can('referrals.manage')?\`<div class="card" style="margin-bottom:14px">
+    \${can('referrals.manage')?\`<div class="card" style="margin-bottom:16px">
       <div class="row">
-        <input id="rRw" class="in ltr" style="width:150px" type="number" step="0.01" value="\${r.referralReward}" placeholder="المكافأة $"/>
-        <input id="rPct" class="in ltr" style="width:150px" type="number" step="0.1" value="\${r.referralCommissionPct}" placeholder="النسبة %"/>
-        <button class="btn pri" id="rSave">حفظ إعدادات الإحالة</button>
+        <div class="fld" style="margin:0;width:160px"><label>المكافأة الثابتة ($)</label><input id="rRw" class="in ltr" type="number" step="0.01" value="\${r.referralReward}"/></div>
+        <div class="fld" style="margin:0;width:160px"><label>العمولة (%)</label><input id="rPct" class="in ltr" type="number" step="0.1" value="\${r.referralCommissionPct}"/></div>
+        <button class="btn pri" id="rSave" style="margin-top:20px">حفظ إعدادات الإحالة</button>
       </div>
     </div>\`:''}
-    <div class="card"><h3 style="margin-bottom:10px">🏆 أعلى المحيلين</h3><div class="tbl-wrap"><table>
+    <div class="card"><div class="card-hd"><h3>🏆 أعلى المحيلين</h3></div><div class="tbl-wrap"><table>
       <thead><tr><th>المستخدم</th><th>ID</th><th>عدد الإحالات</th><th>أرباح الإحالة</th></tr></thead>
-      <tbody>\${r.top.map(x=>\`<tr><td>\${esc(x.name)}</td><td class="ltr">\${x.id}</td><td><b>\${x.count}</b></td><td class="ltr" style="color:var(--em)">\${money(x.earned)}</td></tr>\`).join('')||'<tr><td colspan="4">لا يوجد</td></tr>'}</tbody>
+      <tbody>\${r.top.map((x,i)=>\`<tr class="clickable" onclick="openUser(\${x.id})">
+        <td><div class="u-cell"><span class="rank-badge \${i<3?'rank-'+(i+1):''}">\${i+1}</span>\${avatarHtml(x,'sm')}<div class="u-info"><span class="u-name">\${esc(x.name)}</span><span class="u-sub">\${x.username?'@'+esc(x.username):'—'}</span></div></div></td>
+        <td class="ltr num">\${x.id}</td>
+        <td><b class="num">\${x.count}</b></td>
+        <td class="ltr num" style="color:var(--em);font-weight:800">\${money(x.earned)}</td>
+      </tr>\`).join('')||'<tr><td colspan="4" class="empty">لا يوجد</td></tr>'}</tbody>
     </table></div></div>\`;
   if($('#rSave')) $('#rSave').onclick = async () => {
     try{ await api('referrals.updateSettings', {referralReward:Number($('#rRw').value), referralCommissionPct:Number($('#rPct').value)}); toast('تم حفظ إعدادات الإحالة'); renderReferrals(); }
@@ -3195,7 +3802,7 @@ async function renderSettings(){
       <div class="fld"><label>هدف المهام اليومي</label><input id="sGoal" class="in ltr" type="number" value="\${s.dailyGoal}"/></div>
       <div class="fld"><label>مكافأة الصندوق اليومي $</label><input id="sCh" class="in ltr" type="number" step="0.01" value="\${s.chestReward}"/></div>
     </div>
-    <div class="grid g2" style="margin:12px 0">
+    <div class="grid g2" style="margin:14px 0">
       <label class="tog"><span>تفعيل تسجيل المستخدمين الجدد</span><input type="checkbox" id="sReg" \${s.registrationEnabled?'checked':''}/></label>
       <label class="tog"><span>تفعيل طلبات السحب</span><input type="checkbox" id="sWd" \${s.withdrawEnabled?'checked':''}/></label>
       <label class="tog"><span>تفعيل المهام</span><input type="checkbox" id="sTsk" \${s.tasksEnabled?'checked':''}/></label>
@@ -3241,8 +3848,8 @@ function renderNotify(){
       const payload = {target:$('#nTgt').value, userId:Number($('#nUid').value||0), segment:$('#nSeg').value, text:$('#nTxt').value.trim()};
       const {preview:p} = await api('notify.preview', payload);
       openModal(\`<h3>👁️ معاينة الإشعار قبل الإرسال</h3>
-        <p style="margin-bottom:8px">الفئة: <b>\${esc(p.label)}</b> · عدد المستلمين: <b style="color:var(--gold)">\${p.count}</b></p>
-        <div class="card" style="white-space:pre-wrap;margin-bottom:14px">\${esc(p.text)}</div>
+        <p style="margin-bottom:10px;font-size:13.5px">الفئة: <b>\${esc(p.label)}</b> · عدد المستلمين: <b style="color:var(--gold)">\${p.count}</b></p>
+        <div class="card" style="white-space:pre-wrap;margin-bottom:16px">\${esc(p.text)}</div>
         <div class="row" style="justify-content:flex-end">
           <button class="btn" onclick="closeModal()">إلغاء</button>
           <button class="btn pri" id="nSendGo">🚀 تأكيد الإرسال الآن</button>
@@ -3261,20 +3868,21 @@ function renderNotify(){
 async function renderAdmins(){
   const {admins} = await api('admins.list');
   $('#content').innerHTML = \`
-    <div class="card" style="margin-bottom:14px">
-      <h3 style="margin-bottom:10px">➕ إضافة أدمن أو تعديل دوره</h3>
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-hd"><h3>➕ إضافة أدمن أو تعديل دوره</h3></div>
       <div class="row">
         <input id="aTg" class="in ltr" style="width:160px" placeholder="Telegram ID"/>
         <input id="aName" class="in" style="width:160px" placeholder="الاسم"/>
-        <select id="aRole" class="in" style="width:150px"><option value="owner">مالك (Owner)</option><option value="admin">أدمن (Admin)</option><option value="moderator">مشرف (Moderator)</option><option value="support">دعم (Support)</option></select>
-        <input id="aPass" class="in" style="width:170px" type="password" placeholder="كلمة سر ويب (اختياري)"/>
+        <select id="aRole" class="in" style="width:160px"><option value="owner">مالك (Owner)</option><option value="admin">أدمن (Admin)</option><option value="moderator">مشرف (Moderator)</option><option value="support">دعم (Support)</option></select>
+        <input id="aPass" class="in" style="width:180px" type="password" placeholder="كلمة سر ويب (اختياري)"/>
         <button class="btn pri" id="aAdd">حفظ</button>
       </div>
     </div>
     <div class="card"><div class="tbl-wrap"><table>
-      <thead><tr><th>الاسم</th><th>Telegram ID</th><th>الدور</th><th>أُضيف بواسطة</th><th>إجراء</th></tr></thead>
+      <thead><tr><th>الأدمن</th><th>Telegram ID</th><th>الدور</th><th>أُضيف بواسطة</th><th>إجراء</th></tr></thead>
       <tbody>\${admins.map(a=>\`<tr>
-        <td><b>\${esc(a.name)}</b></td><td class="ltr">\${esc(a.tgId)}</td>
+        <td><div class="u-cell">\${avatarHtml({id:Number(a.tgId)||0, name:a.name},'sm')}<b>\${esc(a.name)}</b></div></td>
+        <td class="ltr num">\${esc(a.tgId)}</td>
         <td><span class="pill \${a.role==='owner'?'warn':'bl'}">\${esc(a.roleLabel)}</span></td>
         <td>\${esc(a.addedBy||'env')}</td>
         <td>\${a.isEnvOwner?'<span class="pill ok">مالك أساسي</span>':\`<button class="btn sm rd" onclick="rmAdmin('\${a.tgId}')">إزالة</button>\`}</td>
@@ -3297,14 +3905,14 @@ async function renderAudit(){
   $('#content').innerHTML = \`<div class="card"><div class="tbl-wrap"><table>
     <thead><tr><th>الوقت</th><th>القناة</th><th>المنفّذ</th><th>الإجراء</th><th>الهدف</th><th>قبل → بعد</th><th>السبب</th></tr></thead>
     <tbody>\${logs.map(l=>\`<tr>
-      <td style="white-space:nowrap">\${dt(l.at)}</td>
+      <td style="white-space:nowrap;font-size:12px">\${dt(l.at)}</td>
       <td><span class="pill \${l.channel==='bot'?'bl':'warn'}">\${l.channel==='bot'?'بوت':'متصفح'}</span></td>
       <td><b>\${esc(l.actorName)}</b><br><small style="color:var(--mu)">\${esc(l.actorRole)}</small></td>
       <td class="ltr">\${esc(l.action)}</td>
-      <td class="ltr">\${esc(l.targetId||'—')}</td>
+      <td class="ltr num">\${esc(l.targetId||'—')}</td>
       <td style="max-width:240px;font-size:11.5px;color:var(--mu)">\${esc(JSON.stringify(l.before||{}))} → \${esc(JSON.stringify(l.after||{}))}</td>
       <td>\${esc(l.reason||'—')}</td>
-    </tr>\`).join('')||'<tr><td colspan="7">لا توجد سجلات بعد</td></tr>'}</tbody>
+    </tr>\`).join('')||'<tr><td colspan="7" class="empty">لا توجد سجلات بعد</td></tr>'}</tbody>
   </table></div></div>\`;
 }
 
@@ -8655,7 +9263,7 @@ var ADMIN = {
   /* النشطون الآن: «في التطبيق الآن» = آخر طلب موقّع خلال 90 ثانية (lastSeen يُحدَّث مع كل طلب، والتطبيق يرسل /ping كل 30 ثانية وهو ظاهر)،
      «في الكراش» = يفتح شاشة اللعبة الآن (crashSeen خلال 30 ثانية) — مع رهانه في الجولة الأخيرة إن وُجد */
   online: async () => {
-    const now = Date.now(), M = 6e4, proj = { id: 1, first_name: 1, last_name: 1, username: 1, balance: 1, lastSeen: 1, crashSeen: 1 };
+    const now = Date.now(), M = 6e4, proj = { id: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, balance: 1, lastSeen: 1, crashSeen: 1 };
     const [bot, crash, n5, n60, n24, last] = await Promise.all([
       users.find({ lastSeen: { $gt: now - 9e4 } }).sort({ lastSeen: -1 }).limit(100).project(proj).toArray(),
       users.find({ crashSeen: { $gt: now - 3e4 } }).sort({ crashSeen: -1 }).limit(100).project(proj).toArray(),
@@ -8667,7 +9275,7 @@ var ADMIN = {
     const bets = last[0] ? await crashBets.find({ round: last[0]._id, status: { $in: CRASH_STATUS } }).toArray() : [];
     const staked = /* @__PURE__ */ new Map();
     bets.forEach((b) => staked.set(b.uid, r2((staked.get(b.uid) || 0) + b.amount)));
-    const row = (x) => ({ id: x.id ?? x._id, name: fullName(x), username: x.username || "", balance: r2(x.balance || 0), lastSeen: x.lastSeen || 0, crashSeen: x.crashSeen || 0, bet: staked.get(x.id ?? x._id) || 0 });
+    const row = (x) => ({ id: x.id ?? x._id, name: fullName(x), username: x.username || "", photo_url: x.photo_url || "", balance: r2(x.balance || 0), lastSeen: x.lastSeen || 0, crashSeen: x.crashSeen || 0, bet: staked.get(x.id ?? x._id) || 0 });
     return {
       counts: { bot5: n5, bot60: n60, bot24: n24, crash: crash.length, crashBettors: staked.size, crashStaked: r2([...staked.values()].reduce((a, v) => a + v, 0)) },
       bot: bot.map(row),
@@ -8725,6 +9333,7 @@ var ADMIN = {
           id: uid,
           name: fullName(x),
           username: x.username,
+          photo_url: x.photo_url || "",
           balance: r2(x.balance || 0),
           totalEarned: r2(x.totalEarned || 0),
           friends: cm.get(uid) || 0,
@@ -8823,7 +9432,7 @@ var ADMIN = {
       },
       history: (history || []).slice(0, 200),
       withdrawals: withdrawals || [],
-      friends: fr.map((f) => ({ name: fullName(f), joinedAt: f.joinedAt, earned: f.refBonus || 0 })),
+      friends: fr.map((f) => ({ id: f.id ?? f._id, name: fullName(f), username: f.username || "", photo_url: f.photo_url || "", joinedAt: f.joinedAt, earned: f.refBonus || 0 })),
       promos: x.usedPromos || []
     };
   },
@@ -8894,7 +9503,7 @@ ${textBody}` : textBody;
   withdrawals: async (b) => {
     const pipe = [
       { $match: { "withdrawals.0": { $exists: true } } },
-      { $project: { withdrawals: 1, first_name: 1, last_name: 1, lastIp: 1, joinedAt: 1, completed: 1, referralEarnings: 1, totalEarned: 1 } },
+      { $project: { withdrawals: 1, first_name: 1, last_name: 1, username: 1, photo_url: 1, lastIp: 1, joinedAt: 1, completed: 1, referralEarnings: 1, totalEarned: 1 } },
       { $unwind: "$withdrawals" }
     ];
     if (b.status && b.status !== "all") pipe.push({ $match: { "withdrawals.status": b.status === "paid" ? isPaid : String(b.status) } });
@@ -8904,6 +9513,8 @@ ${textBody}` : textBody;
           userId: "$_id",
           fn: "$first_name",
           ln: "$last_name",
+          username: { $ifNull: ["$username", ""] },
+          photo_url: { $ifNull: ["$photo_url", ""] },
           lastIp: "$lastIp",
           joinedAt: "$joinedAt",
           completed: "$completed",
@@ -10075,6 +10686,58 @@ ${lastMsgs || "المستخدم يطلب مساعدة عامة"}
     return { ok: true };
   }
 };
+async function serveAdminAvatar(uid, res) {
+  if (!Number.isSafeInteger(uid) || uid <= 0) return res.sendStatus(404);
+  const cached = _adminAvatarCache.get(uid);
+  if (cached && cached.exp > Date.now()) {
+    if (!cached.bytes) return res.sendStatus(404);
+    res.setHeader("Content-Type", cached.mime || "image/jpeg");
+    res.setHeader("Cache-Control", "private, max-age=600");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    return res.send(cached.bytes);
+  }
+  const owner = await getUser(uid);
+  if (!owner) return res.sendStatus(404);
+  let bytes = null;
+  if (/^https?:\/\//i.test(owner.photo_url || "")) {
+    const allowHttp = process.env.NODE_ENV === "test";
+    if (/^https:\/\//i.test(owner.photo_url) || allowHttp) {
+      const r = await fetch(owner.photo_url, { redirect: "error", signal: AbortSignal.timeout(7e3) }).catch(() => null);
+      if (r && r.ok && /^image\//i.test(r.headers.get("content-type") || "")) {
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > 0 && buf.length <= 768e3) bytes = buf;
+      }
+    }
+  }
+  if (!bytes && BOT_TOKEN) {
+    const photos = await tgCall("getUserProfilePhotos", { user_id: uid, limit: 1 }).catch(() => null);
+    const sizes = photos?.result?.photos?.[0] || [];
+    const pick = sizes.find((x) => x.width >= 160 && x.width <= 640 && !(x.file_size > 768e3)) || sizes[sizes.length - 1] || sizes[0];
+    if (pick?.file_id) {
+      const encoded = await downloadTelegramFileBase64(pick.file_id, 768e3).catch(() => null);
+      if (encoded) bytes = Buffer.from(encoded, "base64");
+    }
+  }
+  const mime = bytes ? detectImageMime(bytes) : null;
+  if (!bytes || !mime) {
+    setAdminAvatarCache(uid, { bytes: null, mime: null });
+    return res.sendStatus(404);
+  }
+  setAdminAvatarCache(uid, { bytes, mime });
+  res.setHeader("Content-Type", mime);
+  res.setHeader("Cache-Control", "private, max-age=600");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  return res.send(bytes);
+}
+app.get("/api/admin/avatar/:uid", limiter("adminavatar", 240, 6e4), wrap(async (req, res) => {
+  const token = String(req.headers["x-admin-token"] || req.query.token || "").trim();
+  if (!checkAdmin(token)) return res.sendStatus(401);
+  return serveAdminAvatar(Number(req.params.uid), res);
+}));
 app.post("/api/admin/:action", limiter("admin", 60, 6e4), (req, res, next) => {
   const run = async () => {
     const action = req.params.action, fn = Object.prototype.hasOwnProperty.call(ADMIN, action) ? ADMIN[action] : null;
@@ -10172,6 +10835,63 @@ app.post("/admin/api/action", limiter("webadminapi", 90, 6e4), wrap(async (req) 
   if (!action || typeof action !== "string") fail("bad_value", 400);
   return adminCore.execAdmin(actor, action, payload || {}, { ip: getClientIp(req) });
 }));
+const _adminAvatarCache = new Map();
+function setAdminAvatarCache(uid, entry) {
+  if (_adminAvatarCache.size >= 400) {
+    const firstKey = _adminAvatarCache.keys().next().value;
+    if (firstKey !== undefined) _adminAvatarCache.delete(firstKey);
+  }
+  _adminAvatarCache.set(uid, { ...entry, exp: Date.now() + (entry.bytes ? 10 * 6e4 : 2 * 6e4) });
+}
+app.get("/admin/api/avatar/:uid", limiter("webadminavatar", 240, 6e4), wrap(async (req, res) => {
+  const actor = getWebAdminActor(req);
+  if (!actor) return res.sendStatus(401);
+  const uid = Number(req.params.uid);
+  if (!Number.isSafeInteger(uid) || uid <= 0) return res.sendStatus(404);
+  const cached = _adminAvatarCache.get(uid);
+  if (cached && cached.exp > Date.now()) {
+    if (!cached.bytes) return res.sendStatus(404);
+    res.setHeader("Content-Type", cached.mime || "image/jpeg");
+    res.setHeader("Cache-Control", "private, max-age=600");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    return res.send(cached.bytes);
+  }
+  const owner = await getUser(uid);
+  if (!owner) return res.sendStatus(404);
+  let bytes = null;
+  if (/^https?:\/\//i.test(owner.photo_url || "")) {
+    const allowHttp = process.env.NODE_ENV === "test";
+    if (/^https:\/\//i.test(owner.photo_url) || allowHttp) {
+      const r = await fetch(owner.photo_url, { redirect: "error", signal: AbortSignal.timeout(7e3) }).catch(() => null);
+      if (r && r.ok && /^image\//i.test(r.headers.get("content-type") || "")) {
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > 0 && buf.length <= 768e3) bytes = buf;
+      }
+    }
+  }
+  if (!bytes && BOT_TOKEN) {
+    const photos = await tgCall("getUserProfilePhotos", { user_id: uid, limit: 1 }).catch(() => null);
+    const sizes = photos?.result?.photos?.[0] || [];
+    const pick = sizes.find((x) => x.width >= 160 && x.width <= 640 && !(x.file_size > 768e3)) || sizes[sizes.length - 1] || sizes[0];
+    if (pick?.file_id) {
+      const encoded = await downloadTelegramFileBase64(pick.file_id, 768e3).catch(() => null);
+      if (encoded) bytes = Buffer.from(encoded, "base64");
+    }
+  }
+  const mime = bytes ? detectImageMime(bytes) : null;
+  if (!bytes || !mime) {
+    setAdminAvatarCache(uid, { bytes: null, mime: null });
+    return res.sendStatus(404);
+  }
+  setAdminAvatarCache(uid, { bytes, mime });
+  res.setHeader("Content-Type", mime);
+  res.setHeader("Cache-Control", "private, max-age=600");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  return res.send(bytes);
+}));
+
 async function surveyPostback(network, req, res) {
   try {
     await dbReady();
