@@ -3351,6 +3351,12 @@ var envNum = (k, d, min, max) => {
 };
 var MONETAG_ZONE_ID = (process.env.MONETAG_ZONE_ID || "12092133").trim();
 var MONETAG_POSTBACK_KEY = (process.env.MONETAG_POSTBACK_KEY || "").trim();
+var THEOREMREACH_API_KEY = (process.env.THEOREMREACH_API_KEY || "").trim();
+var THEOREMREACH_SECRET_KEY = (process.env.THEOREMREACH_SECRET_KEY || "").trim();
+var CPX_APP_ID = (process.env.CPX_APP_ID || "").trim();
+var CPX_SECURE_HASH = (process.env.CPX_SECURE_HASH || "").trim();
+var SURVEY_REWARD = 0.1;
+var SURVEY_DAILY_LIMIT = 20;
 var ADS_REWARD = envNum("ADS_REWARD", 0.02, 0, 100);
 var ADS_DAILY_LIMIT = Math.round(envNum("ADS_DAILY_LIMIT", 50, 1, 1e4));
 var ADS_DURATION = Math.round(envNum("ADS_DURATION", 15, 3, 180));
@@ -3459,6 +3465,8 @@ var aiPushC;
 var squadsC;
 var adminUsersC;
 var adminAuditC;
+var surveyTxC;
+var marketOffersC, marketLikesC, marketActivationsC, marketRequestsC, marketSettingsC, marketLogC, marketEventsC, marketAvatarsC, marketVerifiedC;
 var interViews;
 var receipts;
 var receiptJobs;
@@ -3480,6 +3488,20 @@ async function seedTasks() {
   } catch (e) {
     if (e.code !== 11e3) throw e;
   }
+}
+async function ensureSurveyTasks() {
+  const docs = [
+    { _id: "survey-theoremreach", id: "survey-theoremreach", title: "أكمل استطلاع رأي واربح", description: "أجب عن استطلاع قصير من شركائنا، وستصل مكافأتك 0.10$ تلقائيًا فور إكماله. يمكنك تكرار المهمة كل يوم.", reward: SURVEY_REWARD, type: "normal", icon: "star", minutes: 5, url: "", active: !!THEOREMREACH_API_KEY, check: "survey", network: "theoremreach", verifySeconds: 0, ord: -10 },
+    { _id: "survey-cpx", id: "survey-cpx", title: "استطلاعات إضافية واربح", description: "استطلاعات قصيرة إضافية، مكافأة 0.10$ لكل استطلاع مكتمل تصل تلقائيًا.", reward: SURVEY_REWARD, type: "normal", icon: "star", minutes: 5, url: "", active: !!CPX_APP_ID, check: "survey", network: "cpx", verifySeconds: 0, ord: -9 }
+  ];
+  for (const d of docs) await tasksC.updateOne({ _id: d._id }, { $set: d }, { upsert: true });
+}
+function surveyEntryUrl(t, u) {
+  if (t.network === "theoremreach" && THEOREMREACH_API_KEY)
+    return `https://theoremreach.com/respondent_entry/direct?api_key=${encodeURIComponent(THEOREMREACH_API_KEY)}&user_id=${encodeURIComponent(u.id)}`;
+  if (t.network === "cpx" && CPX_APP_ID)
+    return `https://offers.cpx-research.com/index.php?app_id=${encodeURIComponent(CPX_APP_ID)}&ext_user_id=${encodeURIComponent(u.id)}`;
+  return "";
 }
 async function connect() {
   if (!MONGODB_URI) throw new Error("MONGODB_URI missing");
@@ -3503,6 +3525,16 @@ async function connect() {
   squadsC = db.collection("ai_squads");
   adminUsersC = db.collection("admin_users");
   adminAuditC = db.collection("admin_audit");
+  surveyTxC = db.collection("surveyTransactions");
+  marketOffersC = db.collection("marketOffers");
+  marketLikesC = db.collection("marketLikes");
+  marketActivationsC = db.collection("marketActivations");
+  marketRequestsC = db.collection("marketRequests");
+  marketSettingsC = db.collection("marketSettings");
+  marketLogC = db.collection("marketLog");
+  marketEventsC = db.collection("marketEvents");
+  marketAvatarsC = db.collection("marketAvatars");
+  marketVerifiedC = db.collection("marketVerifiedEvents");
   await Promise.all([
     users.createIndex({ invitedBy: 1 }),
     users.createIndex({ totalEarned: -1 }),
@@ -3531,10 +3563,24 @@ async function connect() {
     supportC.createIndex({ unreadAdmin: 1 }),
     aiCacheC.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }),
     aiPushC.createIndex({ variant: 1 }),
-    squadsC.createIndex({ day: 1 })
+    squadsC.createIndex({ day: 1 }),
+    marketOffersC.createIndex({ status: 1, createdAt: -1 }),
+    marketOffersC.createIndex({ owner: 1, service: 1, day: 1, status: 1 }),
+    marketOffersC.createIndex({ buyer: 1, service: 1, status: 1, soldAt: 1 }),
+    marketLikesC.createIndex({ offerId: 1 }),
+    marketLikesC.createIndex({ uid: 1, offerId: 1 }, { unique: true }),
+    marketActivationsC.createIndex({ uid: 1, role: 1 }, { unique: true }),
+    marketActivationsC.createIndex({ at: -1 }),
+    marketRequestsC.createIndex({ uid: 1, requestId: 1 }, { unique: true }),
+    marketLogC.createIndex({ at: -1 }),
+    marketEventsC.createIndex({ uid: 1, at: -1 }),
+    marketAvatarsC.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    marketAvatarsC.createIndex({ uid: 1, expiresAt: -1 }),
+    marketVerifiedC.createIndex({ uid: 1, service: 1, used: 1, at: 1 })
   ]);
   await tasksC.deleteMany({ $or: [{ type: "cpa" }, { check: "cpa" }] });
   await seedTasks();
+  await ensureSurveyTasks();
   await adminCore.ensureIndexes();
   receiptJobs = db.collection("activityReceipts");
   if (BOT_TOKEN && !DEV_MODE && process.env.RECEIPTS_ENABLED !== "0") {
@@ -3773,6 +3819,7 @@ async function saveAdsgramTask(inp) {
   const next = sanitizeAdsgramTask(inp, cur);
   await settingsC.updateOne({ _id: "main" }, { $set: { adsgramTask: next } }, { upsert: true });
   cfgCache = { at: 0, v: null };
+  if (marketOffersC) await marketLock(async () => { await marketPrepare(await CFG()); }).catch(() => {});
   return { before: cur, after: next };
 }
 var CFG = async () => {
@@ -3803,6 +3850,12 @@ var mkUser = (id, o = {}) => ({
   lastAdsgramTaskAt: 0,
   adsgramTaskDays: {},
   adsgramTaskEarned: 0,
+  marketActive: false,
+  buyerActive: false,
+  marketSales: 0,
+  marketLevel: 1,
+  marketProgress: 0,
+  marketQuota: {},
   lastInterstitialAt: 0,
   interstitialDays: {},
   taskState: {},
@@ -3849,23 +3902,28 @@ async function mutate(filter, o) {
   return users.findOneAndUpdate(filter, stages, { returnDocument: "after" });
 }
 var credit = (filter, type, amount, extra = {}, o = {}) => {
-  const a = r2(amount);
+  const a = r4(amount);
   return mutate(filter, { ...o, amount: a, tx: { type, amount: a, at: Date.now(), ...extra } });
 };
 var dailyOf = (u, c) => ({ done: Math.min((u.taskDays || {})[dayKey()] || 0, c.dailyGoal), goal: c.dailyGoal, claimed: u.chestDay === dayKey(), reward: c.chestReward });
 async function profileOf(u) {
-  if (u?.mining?.active && Date.now() >= Number(u.mining.endsAt)) {
+  const now = marketNow();
+  if (u?.mining?.active && now >= Number(u.mining.endsAt)) {
     await settleMiningIfReady(u.id).catch(() => {
     });
     u = await getUser(u.id) || u;
   }
-  const c = await CFG(), now = Date.now(), day = dayKey();
+  const c = await CFG(), day = dayKey(now);
   const claimedToday = u.lastCheckin && now - u.lastCheckin < DAY;
   const friends = await users.countDocuments({ invitedBy: u.id });
+  const mq = await marketProfileExtras(u, c, now).catch(() => null);
   return {
     activityReceipts: { delivery: deliveryOf(u) },
     balance: r4(u.balance),
     adsTotal: adsTotalOf(u),
+    quotaResetAt: mq ? mq.quotaResetAt : marketResetAt(now),
+    seller: mq ? mq.seller : (u.marketActive ? { active: true, level: marketLevelOf(u) } : null),
+    buyerActive: !!u.buyerActive,
     totalEarned: r4(u.totalEarned),
     completedTasks: u.completed,
     friends,
@@ -3879,37 +3937,24 @@ async function profileOf(u) {
     history: (u.history || []).slice(0, 60),
     withdrawals: (u.withdrawals || []).slice(0, 20),
     ads: { done: (u.adDays || {})[day] || 0, limit: adLimitOf(u, c.ads, day), bonus: adBonusOf(u, day), reward: c.ads.reward, nextAt: u.lastAd && now < u.lastAd + c.ads.cooldown * 1e3 ? u.lastAd + c.ads.cooldown * 1e3 : 0 },
-    adsgram: (() => {
-      const ag = c.adsgram;
-      const agDone = Number((u.adsgramDays || {})[day] || 0);
-      const agNext = u.lastAdsgramAt && now < u.lastAdsgramAt + ag.cooldown * 1e3 ? u.lastAdsgramAt + ag.cooldown * 1e3 : 0;
-      return {
-        enabled: ag.enabled !== false,
-        blockId: ag.blockId || "67496",
-        reward: ag.reward,
-        done: agDone,
-        limit: ag.dailyLimit,
-        remaining: Math.max(0, ag.dailyLimit - agDone),
-        cooldown: ag.cooldown,
-        nextAt: agNext
-      };
-    })(),
-    adsgramTask: (() => {
-      const t = c.adsgramTask;
-      const done = Number((u.adsgramTaskDays || {})[day] || 0);
-      const nextAt = u.lastAdsgramTaskAt && now < u.lastAdsgramTaskAt + t.cooldownSec * 1e3 ? u.lastAdsgramTaskAt + t.cooldownSec * 1e3 : 0;
-      return {
-        enabled: t.enabled !== false,
-        blockId: t.blockId,
-        reward: t.reward,
-        done,
-        limit: t.dailyLimit,
-        remaining: Math.max(0, t.dailyLimit - done),
-        cooldown: t.cooldownSec,
-        cooldownSec: t.cooldownSec,
-        nextAt
-      };
-    })(),
+    adsgram: mq ? mq.adsgram : {
+      enabled: c.adsgram.enabled !== false, blockId: c.adsgram.blockId || "67496",
+      reward: c.adsgram.reward, done: Number((u.adsgramDays || {})[day] || 0),
+      dailyRemaining: Math.max(0, c.adsgram.dailyLimit - Number((u.adsgramDays || {})[day] || 0)),
+      marketRemaining: 0, limit: c.adsgram.dailyLimit,
+      remaining: Math.max(0, c.adsgram.dailyLimit - Number((u.adsgramDays || {})[day] || 0)),
+      cooldown: c.adsgram.cooldown,
+      nextAt: u.lastAdsgramAt && now < u.lastAdsgramAt + c.adsgram.cooldown * 1e3 ? u.lastAdsgramAt + c.adsgram.cooldown * 1e3 : 0
+    },
+    adsgramTask: mq ? mq.adsgramTask : {
+      enabled: c.adsgramTask.enabled !== false, blockId: c.adsgramTask.blockId,
+      reward: c.adsgramTask.reward, done: Number((u.adsgramTaskDays || {})[day] || 0),
+      dailyRemaining: Math.max(0, c.adsgramTask.dailyLimit - Number((u.adsgramTaskDays || {})[day] || 0)),
+      marketRemaining: 0, limit: c.adsgramTask.dailyLimit,
+      remaining: Math.max(0, c.adsgramTask.dailyLimit - Number((u.adsgramTaskDays || {})[day] || 0)),
+      cooldown: c.adsgramTask.cooldownSec, cooldownSec: c.adsgramTask.cooldownSec,
+      nextAt: u.lastAdsgramTaskAt && now < u.lastAdsgramTaskAt + c.adsgramTask.cooldownSec * 1e3 ? u.lastAdsgramTaskAt + c.adsgramTask.cooldownSec * 1e3 : 0
+    },
     refBoost: u.refBoost && Number(u.refBoost.remaining) > 0 ? { rate: r2(u.refBoost.rate), remaining: Number(u.refBoost.remaining), total: Number(u.refBoost.total || u.refBoost.remaining), grantedAt: u.refBoost.grantedAt || 0 } : null,
     happyHour: u.happyHour && Number(u.happyHour.expiresAt) > now ? { mult: Number(u.happyHour.mult), expiresAt: Number(u.happyHour.expiresAt) } : null,
     dailyQuest: u.dailyQuest && u.dailyQuest.day === day ? u.dailyQuest : null,
@@ -3926,7 +3971,7 @@ var publicTask = (t, u) => {
   const st = (u.taskState || {})[t.id] || {};
   return { ...pub, url: taskUrl(t, u), status: st.status || "available", verifyAt: st.verifyAt || 0, opened: !!st.openedAt };
 };
-var taskUrl = (t, u) => String(t.url || "").replace(/\{uid\}/g, String(u.id || ""));
+var taskUrl = (t, u) => t.check === "survey" ? surveyEntryUrl(t, u) : String(t.url || "").replace(/\{uid\}/g, String(u.id || ""));
 var parseRef = (sp) => {
   const m = /^(?:ref_)?(\d{3,15})$/.exec(String(sp || "").trim());
   return m ? Number(m[1]) : 0;
@@ -4668,6 +4713,14 @@ U.get("/user/profile", wrap(async (req) => {
   const u = req.u;
   return { user: { id: u.id, first_name: u.first_name, last_name: u.last_name, username: u.username, photo_url: u.photo_url }, profile: await profileOf(u) };
 }));
+U.get("/market/state", limiter("marketstate", 120, 6e4, (r) => r.u.id), wrap(async (req) => {
+  return marketLock(() => marketStateFor(req.u));
+}));
+for (const marketActionName of ["list", "buy", "cancel", "like"]) {
+  U.post("/market/" + marketActionName, limiter("market" + marketActionName, 60, 6e4, (r) => r.u.id), wrap(async (req) => {
+    return marketLock(() => marketActionInner(marketActionName, req.u, req.body || {}));
+  }));
+}
 U.get("/tasks", wrap(async (req) => {
   const cfg = await CFG();
   if (cfg.tasksEnabled === false) return { tasks: [], disabled: true };
@@ -4682,6 +4735,13 @@ U.post("/tasks/start", wrap(async (req) => {
   const t = await tasksC.findOne({ _id: id, active: { $ne: false }, type: { $ne: "cpa" }, check: { $ne: "cpa" } });
   if (!t) fail("not_found", 404);
   const cur = (u.taskState || {})[id];
+  if (t.check === "survey") {
+    const url = surveyEntryUrl(t, u);
+    if (!url) fail("survey_unavailable", 503, { message: "الاستطلاعات غير متاحة حاليًا، حاول لاحقًا" });
+    const st2 = { status: "started", verifyAt: 0, startedAt: Date.now() };
+    await users.updateOne({ _id: u.id }, { $set: { [`taskState.${id}`]: st2 } });
+    return { task: publicTask(t, { id: u.id, taskState: { [id]: st2 } }), url };
+  }
   if (cur?.status === "done") fail("task_done", 409);
   let st = cur;
   if (!cur) {
@@ -4769,6 +4829,7 @@ U.post("/tasks/claim", wrap(async (req) => {
   if (!ID_RE.test(id)) fail("not_found", 404);
   const t = await tasksC.findOne({ _id: id, type: { $ne: "cpa" }, check: { $ne: "cpa" } });
   if (!t) fail("not_found", 404);
+  if (t.check === "survey") fail("survey_auto", 409, { message: "مكافأة الاستطلاع تصل تلقائيًا فور إكماله، لا حاجة للضغط على استلام" });
   const p = `taskState.${id}`, st = (u.taskState || {})[id];
   if (st?.status === "done") fail("task_done", 409);
   if (!st) fail("task_pending", 409);
@@ -5118,137 +5179,10 @@ U.post("/ads/claim", limiter("adsclaim", 30, 6e4, (r) => r.u.id), wrap(async (re
   return { profile: await profileOf(await getUser(req.u.id) || nu), reward: adRw };
 }));
 U.post("/adsgram/claim", limiter("adsgramclaim", 30, 6e4, (r) => r.u.id), wrap(async (req) => {
-  const u = await getUser(req.u.id) || req.u;
-  const ag = (await CFG()).adsgram;
-  const now = Date.now();
-  const day = dayKey(now);
-  const agPath = `adsgramDays.${day}`;
-  const limit = Math.max(1, Number(ag.dailyLimit) || 20);
-  const cooldownMs = Math.max(0, Number(ag.cooldown) || 0) * 1e3;
-  if (!ag.enabled) fail("adsgram_disabled", 403);
-  if (Number((u.adsgramDays || {})[day] || 0) >= limit) fail("adsgram_limit", 409);
-  if (u.lastAdsgramAt && cooldownMs > 0 && now < u.lastAdsgramAt + cooldownMs) {
-    fail("adsgram_wait", 429, { wait: Math.ceil((u.lastAdsgramAt + cooldownMs - now) / 1e3) });
-  }
-  const agRw = r2(Number(ag.reward) || 0);
-  const filter = {
-    _id: u.id,
-    banned: { $ne: true },
-    [agPath]: { $not: { $gte: limit } }
-  };
-  if (cooldownMs > 0) filter.lastAdsgramAt = { $not: { $gt: now - cooldownMs } };
-  const nu = await credit(
-    filter,
-    "gift",
-    agRw,
-    { ref: "مكافأة إعلان AdsGram", network: "adsgram" },
-    {
-      activity: "ad",
-      set: { lastAdsgramAt: now },
-      inc: { [agPath]: 1 },
-      expr: { adsgramEarned: rnd("$adsgramEarned", agRw) }
-    }
-  );
-  if (!nu) {
-    const cur = await getUser(u.id) || {};
-    if (Number((cur.adsgramDays || {})[day] || 0) >= limit) fail("adsgram_limit", 409);
-    if (cur.lastAdsgramAt && cooldownMs > 0 && now < cur.lastAdsgramAt + cooldownMs) {
-      fail("adsgram_wait", 429, { wait: Math.ceil((cur.lastAdsgramAt + cooldownMs - now) / 1e3) });
-    }
-    fail("adsgram_wait", 409);
-  }
-  if (adImps) {
-    await adImps.insertOne({
-      uid: u.id,
-      userName: fullName(u),
-      username: u.username || "",
-      network: "adsgram",
-      provider: "adsgram",
-      eventType: "claim",
-      amount: agRw,
-      blockId: ag.blockId || "67496",
-      day,
-      at: now
-    }).catch(() => {
-    });
-  }
-  logUserActivity(req.u.id, {
-    type: "adsgram_claim",
-    title: "أكمل إعلان AdsGram وحصل على مكافأة",
-    detail: `AdsGram (${ag.blockId || "67496"})`,
-    amount: agRw,
-    screen: "tasks",
-    at: now
-  }).catch(() => {
-  });
-  const fresh = await getUser(req.u.id) || nu;
-  return { profile: await profileOf(fresh), reward: agRw };
+  return marketLock(() => marketClaimInner("adsgram", req.u));
 }));
 U.post("/adsgram-task/claim", limiter("adsgramtaskclaim", 30, 6e4, (r) => r.u.id), wrap(async (req) => {
-  const u = await getUser(req.u.id) || req.u;
-  const tc = (await CFG()).adsgramTask;
-  const now = Date.now();
-  const day = dayKey(now);
-  const dayPath = `adsgramTaskDays.${day}`;
-  const limit = Math.max(1, Number(tc.dailyLimit) || 10);
-  const cooldownMs = Math.max(0, Number(tc.cooldownSec) || 0) * 1e3;
-  if (!tc.enabled) fail("adsgram_task_disabled", 403);
-  if (Number((u.adsgramTaskDays || {})[day] || 0) >= limit) fail("adsgram_task_limit", 409);
-  if (u.lastAdsgramTaskAt && cooldownMs > 0 && now < u.lastAdsgramTaskAt + cooldownMs) {
-    fail("adsgram_task_wait", 429, { wait: Math.ceil((u.lastAdsgramTaskAt + cooldownMs - now) / 1e3) });
-  }
-  const rw = r4(tc.reward);
-  const filter = {
-    _id: u.id,
-    banned: { $ne: true },
-    [dayPath]: { $not: { $gte: limit } }
-  };
-  if (cooldownMs > 0) filter.lastAdsgramTaskAt = { $not: { $gt: now - cooldownMs } };
-  const nu = await users.findOneAndUpdate(filter, [{
-    $set: {
-      lastAdsgramTaskAt: now,
-      [dayPath]: { $add: [{ $ifNull: [`$${dayPath}`, 0] }, 1] },
-      balance: { $round: [{ $add: [{ $ifNull: ["$balance", 0] }, rw] }, 4] },
-      totalEarned: { $round: [{ $add: [{ $ifNull: ["$totalEarned", 0] }, rw] }, 4] },
-      adsgramTaskEarned: { $round: [{ $add: [{ $ifNull: ["$adsgramTaskEarned", 0] }, rw] }, 4] },
-      history: { $slice: [{ $concatArrays: [[lit({ type: "gift", amount: rw, at: now, ref: "مكافأة إكمال مهمة", network: "adsgram-task" })], { $ifNull: ["$history", []] }] }, 500] }
-    }
-  }, ...await receiptStages({ kind: "adsgram_task", amount: rw })], { returnDocument: "after" });
-  if (!nu) {
-    const cur = await getUser(u.id) || {};
-    if (Number((cur.adsgramTaskDays || {})[day] || 0) >= limit) fail("adsgram_task_limit", 409);
-    if (cur.lastAdsgramTaskAt && cooldownMs > 0 && now < cur.lastAdsgramTaskAt + cooldownMs) {
-      fail("adsgram_task_wait", 429, { wait: Math.ceil((cur.lastAdsgramTaskAt + cooldownMs - now) / 1e3) });
-    }
-    fail("adsgram_task_wait", 409);
-  }
-  if (adImps) {
-    await adImps.insertOne({
-      uid: u.id,
-      userName: fullName(u),
-      username: u.username || "",
-      network: "adsgram-task",
-      provider: "adsgram-task",
-      eventType: "claim",
-      amount: rw,
-      blockId: tc.blockId,
-      day,
-      at: now
-    }).catch(() => {
-    });
-  }
-  logUserActivity(req.u.id, {
-    type: "adsgram_task_claim",
-    title: "أكمل مهمة من المهمات الخاصة وحصل على مكافأة",
-    detail: `مهمات خاصة (${tc.blockId})`,
-    amount: rw,
-    screen: "tasks",
-    at: now
-  }).catch(() => {
-  });
-  const fresh = await getUser(req.u.id) || nu;
-  const profile = await profileOf(fresh);
-  return { profile, reward: rw, adsgramTask: profile.adsgramTask };
+  return marketLock(() => marketClaimInner("special", req.u));
 }));
 async function computeAdsgramTaskOverview() {
   const c = await CFG(), now = Date.now();
@@ -5816,10 +5750,11 @@ var REWARD_TYPE_META = {
   gift: { label: "هدية خاصة", kind: "gift" },
   mining: { label: "ربح التعدين", kind: "mining_profit" },
   mining_profit: { label: "ربح التعدين", kind: "mining_profit" },
-  bonus: { label: "مكافأة خاصة", kind: "reward" }
+  bonus: { label: "مكافأة خاصة", kind: "reward" },
+  market_sale: { label: "بيع حصة في السوق", kind: "market_sale" }
 };
 U.get("/rewards/live", limiter("liverewards", 40, 6e4, (req) => req.u.id), wrap(async () => {
-  const now = Date.now();
+  const now = marketNow();
   if (_liveRewardsCache.items.length && now - _liveRewardsCache.at < 15e3) {
     return { items: _liveRewardsCache.items, now };
   }
@@ -5842,11 +5777,11 @@ U.get("/rewards/live", limiter("liverewards", 40, 6e4, (req) => req.u.id), wrap(
     const t = String(r.h?.type || "bonus").toLowerCase();
     const meta = REWARD_TYPE_META[t] || { label: "مكافأة جديدة", kind: "chest" };
     return {
-      id: `${r.id}_${r.h?.at || idx}_${idx}`,
-      who: maskRewardWho(r.first_name, r.id),
+      id: String(r.h?.eventId || ("rw_" + crypto.createHash("sha256").update(String(r.id) + ":" + String(r.h?.at || idx) + ":" + t).digest("hex").slice(0, 18))),
+      who: maskNameMarket(r.first_name),
       label: meta.label,
       kind: meta.kind,
-      amount: r2(Number(r.h?.amount) || 0),
+      amount: r4(Number(r.h?.amount) || 0),
       at: Number(r.h?.at) || now
     };
   }).filter((x) => x.amount > 0);
@@ -5944,6 +5879,7 @@ U.post("/mining/step", limiter("miningstep", 30, 6e4, (req) => req.u.id), wrap(a
 }));
 U.post("/mining/start", limiter("miningstart", 15, 6e4, (req) => req.u.id), wrap(async (req) => {
   await settleMiningIfReady(req.u.id);
+  fail("mining_closed", 409, { message: MARKET_MSG.mining_closed });
   const u = await getUser(req.u.id) || req.u;
   if (u.mining?.active) fail("mining_active", 409);
   const principal = r2(Number(u.balance) || 0);
@@ -8930,7 +8866,7 @@ ${textBody}` : textBody;
     return { ok: true, id: x.id, bonus: nextBonus, limit: (Number(c.ads?.dailyLimit) || ADS_DAILY_LIMIT) + nextBonus };
   },
   balance: async (b) => {
-    const x = await AU(b.id), a = r2(Number(b.amount));
+    const x = await AU(b.id), a = r4(Number(b.amount));
     if (!Number.isFinite(a) || a === 0) fail("bad_value");
     const ref = String(b.note || (a > 0 ? "إضافة رصيد" : "خصم رصيد")).slice(0, 120);
     const nu = await credit(a < 0 ? { _id: x.id, balance: { $gte: -a } } : { _id: x.id }, "admin", a, { ref }, { earn: false });
@@ -8940,6 +8876,9 @@ ${textBody}` : textBody;
   ban: async (b) => {
     const x = await AU(b.id);
     await users.updateOne({ _id: x.id }, { $set: { banned: !!b.banned, banReason: b.banned ? String(b.reason || "").slice(0, 160) : "" } });
+    if (b.banned && marketOffersC) {
+      await marketLock(() => marketOffersC.updateMany({ status: "open", owner: x.id }, { $set: { status: "expired", expiredAt: marketNow(), expireReason: "owner_banned" } })).catch(() => {});
+    }
     return { ok: true };
   },
   delete: async (b) => {
@@ -8947,6 +8886,9 @@ ${textBody}` : textBody;
     await users.deleteOne({ _id: x.id });
     await receiptJobs.deleteMany({ uid: x.id, joinedAt: x.joinedAt });
     await users.updateMany({ invitedBy: x.id }, { $set: { invitedBy: 0 } });
+    if (marketOffersC) {
+      await marketLock(() => marketOffersC.updateMany({ status: "open", owner: x.id }, { $set: { status: "expired", expiredAt: marketNow(), expireReason: "owner_deleted" } })).catch(() => {});
+    }
     return { ok: true };
   },
   withdrawals: async (b) => {
@@ -9074,6 +9016,10 @@ ${textBody}` : textBody;
     await supportC.deleteOne({ _id: id });
     return { ok: true };
   },
+  marketOverview: async () => marketLock(() => marketOverviewInner()),
+  saveMarket: async (b) => marketLock(() => marketSaveInner(b || {})),
+  cancelMarketOffer: async (b) => marketLock(() => marketAdminCancelInner(b || {})),
+  marketRecords: async (b) => marketLock(() => marketRecordsInner(b || {})),
   adsOverview: async () => computeAdsOverview(),
   interstitialOverview: async () => computeInterstitialOverview(),
   saveInterstitial: async (b) => {
@@ -9097,6 +9043,7 @@ ${textBody}` : textBody;
       await settingsC.updateOne({ _id: "main" }, { $set: { ads: next } }, { upsert: true });
     }
     cfgCache = { at: 0, v: null };
+    if (net === "adsgram" && marketOffersC) await marketLock(async () => { await marketPrepare(await CFG()); }).catch(() => {});
     return computeAdsOverview();
   },
   settings: async () => ({ settings: await RAW() }),
@@ -9126,6 +9073,9 @@ ${textBody}` : textBody;
     delete s.cpa;
     if (Object.keys(s).length) await settingsC.updateOne({ _id: "main" }, { $set: s }, { upsert: true });
     cfgCache = { at: 0, v: null };
+    if ((s.adsgram !== void 0 || s.adsgramTask !== void 0) && marketOffersC) {
+      await marketLock(async () => { await marketPrepare(await CFG()); }).catch(() => {});
+    }
     return { settings: await RAW() };
   },
   tasks: async () => ({ tasks: (await listTasks()).filter((t) => t.type !== "cpa" && t.check !== "cpa") }),
@@ -10222,8 +10172,960 @@ app.post("/admin/api/action", limiter("webadminapi", 90, 6e4), wrap(async (req) 
   if (!action || typeof action !== "string") fail("bad_value", 400);
   return adminCore.execAdmin(actor, action, payload || {}, { ip: getClientIp(req) });
 }));
+async function surveyPostback(network, req, res) {
+  try {
+    await dbReady();
+    const q = { ...req.query, ...(req.body || {}) };
+    const uid = Number(q.user_id || q.ext_user_id || q.uid || 0);
+    const txId = String(q.tx_id || q.transaction_id || q.trans_id || "").slice(0, 128);
+    const debug = String(q.debug || "") === "true";
+    const reversal = String(q.reversal || "") === "true" || Number(q.reward_amount_in_dollars ?? q.currency ?? 0) < 0 || Number(q.status ?? 1) === 2;
+    if (!uid || !txId) return res.status(400).send("missing_params");
+    // التحقق من التوقيع إن أرسلته الشبكة
+    const hash = String(q.hash || "");
+    const secret = network === "theoremreach" ? THEOREMREACH_SECRET_KEY : CPX_SECURE_HASH;
+    if (hash && secret) {
+      const full = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+      const unsigned = full.replace(/([?&])hash=[^&]*(&|$)/, (m, a, b) => b ? a : "").replace(/[?&]$/, "");
+      const expect = crypto.createHmac("sha1", secret).update(unsigned).digest("base64");
+      const expectUrl = expect.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      const got = decodeURIComponent(hash);
+      if (got !== expect && got !== expectUrl) return res.status(403).send("bad_hash");
+    } else if (!secret) {
+      return res.status(503).send("not_configured");
+    }
+    if (debug) return res.status(200).send("ok_debug");
+    const key = `${network}:${txId}:${reversal ? "rev" : "ok"}`;
+    const day = dayKey();
+    if (!reversal) {
+      const today = await surveyTxC.countDocuments({ uid, day, reversal: { $ne: true } });
+      if (today >= SURVEY_DAILY_LIMIT) return res.status(200).send("daily_limit");
+    }
+    try {
+      await surveyTxC.insertOne({ _id: key, network, txId, uid, day, reversal, amountUsd: Number(q.reward_amount_in_dollars ?? q.currency ?? 0) || 0, at: Date.now() });
+    } catch (e) {
+      if (e.code === 11e3) return res.status(200).send("duplicate");
+      throw e;
+    }
+    const user = await getUser(uid);
+    if (!user) return res.status(200).send("unknown_user");
+    if (reversal) {
+      await credit({ _id: uid, balance: { $gte: SURVEY_REWARD } }, "survey_reversal", -SURVEY_REWARD, { ref: "إلغاء مكافأة استطلاع", network });
+    } else {
+      await credit({ _id: uid }, "survey", SURVEY_REWARD, { ref: "إكمال استطلاع رأي", network }, { inc: { completed: 1, [`surveyDays.${day}`]: 1 } });
+    }
+    return res.status(200).send("ok");
+  } catch (e) {
+    console.error("[survey postback]", network, e.message);
+    return res.status(500).send("error");
+  }
+}
+app.get("/api/surveys/theoremreach/postback", (req, res) => surveyPostback("theoremreach", req, res));
+app.post("/api/surveys/theoremreach/postback", (req, res) => surveyPostback("theoremreach", req, res));
+app.get("/api/surveys/cpx/postback", (req, res) => surveyPostback("cpx", req, res));
+app.post("/api/surveys/cpx/postback", (req, res) => surveyPostback("cpx", req, res));
+// ===== سوق الخدمات (Market) =====
+// خدمتان فقط: special (المهام الخاصة) وadsgram (عدد الإعلانات).
+// كل مبالغ السوق أعداد صحيحة بوحدة 1/10000 دولار. الرصيد القديم بالدولار بدقة 4 منازل.
+// التسلسل: قفل عملية واحد (mutex) لكل كتابات السوق والمطالبات + تحديثات شرطية
+// وقيود تفرد في MongoDB، حتى لا تتكرر الرسوم أو التحويلات أو الوحدات عند التزامن
+// أو إعادة الطلب. يعمل هذا على نسخة خادم واحدة؛ التوسع لنسخ متعددة يحتاج معاملات
+// MongoDB متعددة المستندات (موثّق في MARKET-DELIVERY.md).
+var MARKET_SERVICES = ["special", "adsgram"];
+var MARKET_CFG_KEY = { special: "adsgramTask", adsgram: "adsgram" };
+var MARKET_DAYS_FIELD = { special: "adsgramTaskDays", adsgram: "adsgramDays" };
+var MARKET_LAST_FIELD = { special: "lastAdsgramTaskAt", adsgram: "lastAdsgramAt" };
+var MARKET_EARNED_FIELD = { special: "adsgramTaskEarned", adsgram: "adsgramEarned" };
+var MARKET_DEFAULT_POLICY = { selling: true, buying: true, likes: true, special: true, adsgram: true, sellerFee: 15000, buyerFee: 50000, maxPerDollar: 6000, salesPerLevel: 1 };
+var MARKET_MSG = {
+  market_paused: "هذه العملية متوقفة مؤقتًا",
+  market_balance: "رصيدك غير كافٍ لإتمام العملية",
+  market_changed: "تغيّر السعر أو التفعيل",
+  market_quota: "تغيّر المتاح للبيع. اختر عددًا من حصتك الحالية",
+  market_closed: "لم يعد العرض متاحًا",
+  market_self: "لا يمكنك شراء عرضك",
+  market_price: "اختر سعرًا ضمن المبلغ المتاح",
+  market_invalid: "تعذّر تنفيذ الطلب. راجع تفاصيل العرض",
+  mining_closed: "التعدين متوقف نهائيًا. أي دورة قديمة تُسوّى مرة واحدة عند انتهائها",
+  adsgram_unverified: "لم يصل إثبات التنفيذ من المزوّد بعد"
+};
+var _marketNowFn = () => Date.now();
+var marketNow = () => _marketNowFn();
+app._setMarketNow = (fn) => {
+  if (process.env.NODE_ENV === "test") _marketNowFn = typeof fn === "function" ? fn : () => Date.now();
+};
+app._resetRateLimits = () => {
+  if (process.env.NODE_ENV === "test") hits.clear();
+};
+var marketChain = Promise.resolve();
+function marketLock(fn) {
+  const p = marketChain.then(() => fn(), () => fn());
+  marketChain = p.catch(() => {});
+  return p;
+}
+function marketDay(ts = marketNow()) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function marketResetAt(now = marketNow()) {
+  const d = new Date(now);
+  d.setHours(24, 0, 0, 0);
+  return d.getTime();
+}
+var marketUnits = (dollars) => Math.round((Number(dollars) || 0) * 10000);
+var marketDollars = (units) => Math.round(units) / 10000;
+var marketCeiling = (totalUnits, maxPerDollar) => Math.floor(totalUnits * maxPerDollar / 10000);
+function maskNameMarket(name) {
+  const first = String(name || "").trim().match(/^\p{L}[\p{L}\p{M}]*/u)?.[0] || "";
+  const letters = Array.from(first.replace(/\p{M}/gu, ""));
+  if (letters.length < 2) return "•••";
+  return letters.slice(0, Math.ceil(letters.length / 2)).join("").slice(0, 32) + "•••";
+}
+var marketLevelOf = (u) => Math.min(100, Math.max(1, Math.round(Number(u?.marketLevel) || 1)));
+function marketFail(code, status = 409) {
+  fail(code, status, { message: MARKET_MSG[code] || code });
+}
+function marketQuotasOf(cfg) {
+  return Object.fromEntries(MARKET_SERVICES.map((k) => {
+    const c = cfg[MARKET_CFG_KEY[k]];
+    return [k, { dailyLimit: Math.max(0, Math.round(Number(c.dailyLimit) || 0)), unit: marketUnits(c.reward) }];
+  }));
+}
+async function marketSettingsDoc(cfg, now = marketNow()) {
+  let doc = await marketSettingsC.findOne({ _id: "main" });
+  const quotas = marketQuotasOf(cfg);
+  if (!doc) {
+    doc = { _id: "main", version: 1, policy: { ...MARKET_DEFAULT_POLICY }, quotaSnapshot: quotas, updatedAt: now };
+    try { await marketSettingsC.insertOne(doc); }
+    catch (e) { if (e.code !== 11000) throw e; doc = await marketSettingsC.findOne({ _id: "main" }); }
+    return doc;
+  }
+  doc.policy = { ...MARKET_DEFAULT_POLICY, ...(doc.policy || {}) };
+  // توحيد الحصص: أي تغيير في الحد اليومي أو قيمة الوحدة من أي شاشة إدارية
+  // يغلق العروض المفتوحة للخدمة المعنية ويرفع إصدار إعدادات السوق ويسجّل التغيير.
+  const snap = doc.quotaSnapshot || {};
+  const changed = MARKET_SERVICES.filter((k) => !snap[k] || snap[k].dailyLimit !== quotas[k].dailyLimit || snap[k].unit !== quotas[k].unit);
+  if (changed.length && doc.quotaSnapshot) {
+    const before = { version: doc.version, policy: doc.policy, quotas: snap };
+    for (const k of changed) {
+      await marketOffersC.updateMany({ status: "open", service: k }, { $set: { status: "expired", expiredAt: now, expireReason: "quota_changed" } });
+    }
+    const after = { version: doc.version + 1, policy: doc.policy, quotas };
+    await marketSettingsC.updateOne({ _id: "main", version: doc.version }, { $set: { version: after.version, quotaSnapshot: quotas, updatedAt: now } });
+    await marketLogC.insertOne({ _id: `log_${crypto.randomBytes(9).toString("hex")}`, action: "settings", at: now, version: after.version, before, after, admin: "config-sync" }).catch(() => {});
+    doc = { ...doc, version: after.version, quotaSnapshot: quotas };
+  } else if (!doc.quotaSnapshot) {
+    await marketSettingsC.updateOne({ _id: "main" }, { $set: { quotaSnapshot: quotas } });
+    doc.quotaSnapshot = quotas;
+  }
+  return doc;
+}
+async function marketPrepare(cfg, now = marketNow()) {
+  const settings = await marketSettingsDoc(cfg, now);
+  const today = marketDay(now);
+  const quotas = marketQuotasOf(cfg);
+  // إغلاق العروض القديمة قبل أي قراءة أو تعديل عند تجدد اليوم أو تغيّر قيمة الوحدة.
+  await marketOffersC.updateMany(
+    { status: "open", $or: [{ day: { $ne: today } }, { service: "special", unit: { $ne: quotas.special.unit } }, { service: "adsgram", unit: { $ne: quotas.adsgram.unit } }] },
+    { $set: { status: "expired", expiredAt: now, expireReason: "stale" } }
+  );
+  // عروض الحسابات المحظورة تُغلق.
+  const openOwners = await marketOffersC.distinct("owner", { status: "open" });
+  if (openOwners.length) {
+    const banned = await users.find({ _id: { $in: openOwners }, banned: true }, { projection: { _id: 1 } }).toArray();
+    if (banned.length) {
+      await marketOffersC.updateMany(
+        { status: "open", owner: { $in: banned.map((x) => x._id) } },
+        { $set: { status: "expired", expiredAt: now, expireReason: "owner_banned" } }
+      );
+    }
+  }
+  return settings;
+}
+async function marketQuota(u, cfg, policy, service, now = marketNow()) {
+  const c = cfg[MARKET_CFG_KEY[service]];
+  const today = marketDay(now);
+  const unit = marketUnits(c.reward);
+  const dailyLimit = Math.max(0, Math.round(Number(c.dailyLimit) || 0));
+  const [reservedAgg, purchases] = await Promise.all([
+    marketOffersC.aggregate([
+      { $match: { owner: u.id, service, day: today, status: { $in: ["open", "sold"] } } },
+      { $group: { _id: "$status", n: { $sum: "$count" } } }
+    ]).toArray(),
+    marketOffersC.find({ buyer: u.id, service, status: "sold" }).sort({ soldAt: 1, _id: 1 }).toArray()
+  ]);
+  const reservedOpen = reservedAgg.find((x) => x._id === "open")?.n || 0;
+  const soldToday = reservedAgg.find((x) => x._id === "sold")?.n || 0;
+  const done = Math.max(0, Number((u[MARKET_DAYS_FIELD[service]] || {})[dayKey(now)] || 0));
+  const mq = u.marketQuota?.[service];
+  const freeUsed = mq && mq.day === today
+    ? Math.max(0, Math.round(Number(mq.freeUsed) || 0))
+    : Math.min(done, dailyLimit);
+  const pendingRaw = u.marketPending?.[service];
+  const pendingByService = pendingRaw && pendingRaw.day === today && Number(pendingRaw.expiresAt) > now
+    ? Math.max(0, Math.round(Number(pendingRaw.count) || 0)) : 0;
+  const pendingByDay = Math.max(0, Math.round(Number(u.marketPending?.[today]?.[service]) || 0));
+  const pending = pendingByService + pendingByDay;
+  const dailyRemaining = Math.max(0, dailyLimit - freeUsed - reservedOpen - soldToday);
+  const marketRemaining = purchases.reduce((s, p) => s + Math.max(0, p.count - (p.used || 0)), 0);
+  const firstPurchase = purchases.find((p) => (p.used || 0) < p.count) || null;
+  const enabled = c.enabled !== false;
+  const available = enabled && policy[service] ? Math.max(0, dailyRemaining - pending) : 0;
+  const rewardUnits = dailyRemaining > 0 ? unit : (firstPurchase ? firstPurchase.unit : unit);
+  return {
+    service, cfg: c, unit, dailyLimit, done, freeUsed, reservedOpen, soldToday, pending,
+    dailyRemaining, marketRemaining, remaining: dailyRemaining + marketRemaining,
+    available, purchases, firstPurchase, rewardUnits, enabled
+  };
+}
+function marketProfileBlock(q, now) {
+  const c = q.cfg;
+  const cooldownSec = q.service === "special" ? Math.max(0, Number(c.cooldownSec) || 0) : Math.max(0, Number(c.cooldown) || 0);
+  return { q, cooldownSec };
+}
+async function marketProfileExtras(u, cfg, now = marketNow()) {
+  if (!marketOffersC) return null;
+  const settings = await marketSettingsDoc(cfg, now);
+  const out = { quotaResetAt: marketResetAt(now), buyerActive: !!u.buyerActive, seller: u.marketActive ? { active: true, level: marketLevelOf(u) } : null };
+  for (const service of MARKET_SERVICES) {
+    const q = await marketQuota(u, cfg, settings.policy, service, now);
+    const { cooldownSec } = marketProfileBlock(q, now);
+    const lastAt = Number(u[MARKET_LAST_FIELD[service]] || 0);
+    const block = {
+      enabled: q.enabled,
+      blockId: q.cfg.blockId,
+      done: q.done,
+      dailyRemaining: q.dailyRemaining,
+      marketRemaining: q.marketRemaining,
+      remaining: q.remaining,
+      limit: q.done + q.remaining,
+      reward: marketDollars(q.rewardUnits),
+      nextAt: lastAt && now < lastAt + cooldownSec * 1000 ? lastAt + cooldownSec * 1000 : 0,
+      cooldown: cooldownSec
+    };
+    if (service === "special") block.cooldownSec = cooldownSec;
+    out[MARKET_CFG_KEY[service]] = block;
+  }
+  return out;
+}
+async function marketAvatarTicket(u, now = marketNow()) {
+  if (!u || !u.photo_url) return null;
+  const uid = Number(u.id ?? u._id);
+  if (!Number.isSafeInteger(uid) || uid <= 0) return null;
+  const existing = await marketAvatarsC.findOne({ uid, expiresAt: { $gt: now } });
+  if (existing) return existing._id;
+  const ticket = crypto.randomBytes(24).toString("base64url");
+  await marketAvatarsC.insertOne({ _id: ticket, uid, createdAt: now, expiresAt: now + 10 * 60 * 1000 }).catch(() => {});
+  return ticket;
+}
+async function marketSellerPublic(u, now = marketNow()) {
+  if (!u) return { name: "•••", avatar: null, level: 1 };
+  return { name: maskNameMarket(u.first_name), avatar: await marketAvatarTicket(u, now), level: marketLevelOf(u) };
+}
+async function marketStateFor(u, now = marketNow()) {
+  const cfg = await CFG();
+  const settings = await marketPrepare(cfg, now);
+  const policy = settings.policy;
+  const fresh = await getUser(u.id) || u;
+  const stock = {};
+  for (const service of MARKET_SERVICES) {
+    const q = await marketQuota(fresh, cfg, policy, service, now);
+    stock[service] = { available: q.available, unit: q.unit };
+  }
+  const [offerRows, saleRows, purchaseRows] = await Promise.all([
+    marketOffersC.find({ status: "open", owner: { $ne: fresh.id } }).sort({ createdAt: -1, _id: -1 }).toArray(),
+    marketOffersC.find({ owner: fresh.id }).sort({ createdAt: -1, _id: -1 }).toArray(),
+    marketOffersC.find({ buyer: fresh.id, status: "sold" }).sort({ soldAt: -1, _id: -1 }).toArray()
+  ]);
+  const visibleOffers = offerRows.filter((r) => policy[r.service]);
+  const allRows = [...visibleOffers, ...saleRows, ...purchaseRows];
+  const ownerIds = [...new Set(allRows.map((r) => r.owner))];
+  const owners = ownerIds.length
+    ? await users.find({ _id: { $in: ownerIds } }, { projection: { id: 1, first_name: 1, photo_url: 1, marketLevel: 1 } }).toArray()
+    : [];
+  const ownerById = new Map(owners.map((x) => [x._id, x]));
+  const offerIds = allRows.map((r) => r._id);
+  const [likeAgg, myLikes] = offerIds.length ? await Promise.all([
+    marketLikesC.aggregate([{ $match: { offerId: { $in: offerIds } } }, { $group: { _id: "$offerId", n: { $sum: 1 } } }]).toArray(),
+    marketLikesC.find({ uid: fresh.id, offerId: { $in: offerIds } }, { projection: { offerId: 1 } }).toArray()
+  ]) : [[], []];
+  const likeCount = new Map(likeAgg.map((x) => [x._id, x.n]));
+  const likedSet = new Set(myLikes.map((x) => x.offerId));
+  const sellerCache = new Map();
+  const sellerOf = async (ownerId) => {
+    if (!sellerCache.has(ownerId)) sellerCache.set(ownerId, await marketSellerPublic(ownerById.get(ownerId), now));
+    return sellerCache.get(ownerId);
+  };
+  const rowOf = async (r, extra = {}) => ({
+    id: r._id, service: r.service, count: r.count, unit: r.unit, price: r.price,
+    status: r.status, createdAt: r.createdAt, likes: likeCount.get(r._id) || 0,
+    liked: likedSet.has(r._id), seller: await sellerOf(r.owner), ...extra
+  });
+  const offers = [];
+  for (const r of visibleOffers) offers.push(await rowOf(r));
+  const sales = [];
+  for (const r of saleRows) sales.push(await rowOf(r));
+  const purchases = [];
+  for (const r of purchaseRows) purchases.push(await rowOf(r, { used: r.used || 0, soldAt: r.soldAt }));
+  return {
+    market: {
+      day: marketDay(now),
+      resetAt: marketResetAt(now),
+      policy,
+      stock,
+      me: { ...(await marketSellerPublic(fresh, now)), active: !!fresh.marketActive, buyerActive: !!fresh.buyerActive, sales: Math.max(0, Math.round(Number(fresh.marketSales) || 0)) },
+      offers, sales, purchases
+    },
+    profile: await profileOf(fresh)
+  };
+}
+function marketCanonical(v) {
+  if (Array.isArray(v)) return "[" + v.map(marketCanonical).join(",") + "]";
+  if (v && typeof v === "object") return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + marketCanonical(v[k])).join(",") + "}";
+  return JSON.stringify(v);
+}
+async function marketActivationFee(u, role, policy) {
+  const existing = await marketActivationsC.findOne({ _id: `${u.id}:${role}` });
+  if (existing) return 0;
+  return role === "seller" ? policy.sellerFee : policy.buyerFee;
+}
+async function marketChargeActivation(u, role, fee, now) {
+  // قيد التفرد (حساب، دور) يمنع تكرار الخصم حتى مع طلبين متزامنين.
+  try {
+    await marketActivationsC.insertOne({ _id: `${u.id}:${role}`, uid: u.id, role, fee, at: now });
+  } catch (e) {
+    if (e.code === 11000) return false;
+    throw e;
+  }
+  const flag = role === "seller" ? "marketActive" : "buyerActive";
+  const type = role === "seller" ? "market_activation" : "market_buyer_activation";
+  const updated = await mutate(
+    { _id: u.id, banned: { $ne: true }, balance: { $gte: fee / 10000 - 1e-9 } },
+    {
+      amount: -fee / 10000, earn: false,
+      tx: { type, amount: -fee / 10000, at: now, ref: role === "seller" ? "تفعيل البيع في السوق" : "تفعيل الشراء في السوق" },
+      set: role === "seller" ? { [flag]: true, marketLevel: marketLevelOf(u) } : { [flag]: true }
+    }
+  );
+  if (!updated) {
+    await marketActivationsC.deleteOne({ _id: `${u.id}:${role}` }).catch(() => {});
+    marketFail("market_balance");
+  }
+  return true;
+}
+async function marketActionInner(action, u, body, now = marketNow()) {
+  const cfg = await CFG();
+  const settings = await marketPrepare(cfg, now);
+  const policy = settings.policy;
+  const fresh = await getUser(u.id) || u;
+  if (fresh.banned) fail("banned", 403);
+  const requestId = String(body?.requestId || "");
+  if (!/^[A-Za-z0-9_-]{8,80}$/.test(requestId)) marketFail("market_invalid", 400);
+  const { requestId: _ignored, ...fields } = body || {};
+  const signature = marketCanonical([action, fields]);
+  const prevRequest = await marketRequestsC.findOne({ _id: `${fresh.id}:${requestId}` });
+  if (prevRequest) {
+    if (prevRequest.signature !== signature) marketFail("market_invalid", 400);
+    return marketStateFor(fresh, now);
+  }
+  if (action === "list") {
+    const { service, count, price, unit, fee, day } = fields;
+    if (!MARKET_SERVICES.includes(service)) marketFail("market_invalid", 400);
+    if (!policy.selling || !policy[service]) marketFail("market_paused");
+    const q = await marketQuota(fresh, cfg, policy, service, now);
+    if (!q.enabled) marketFail("market_paused");
+    const expectedFee = await marketActivationFee(fresh, "seller", policy);
+    if (day !== marketDay(now) || unit !== q.unit || fee !== expectedFee) marketFail("market_changed");
+    if (!Number.isSafeInteger(count) || count <= 0) marketFail("market_invalid", 400);
+    if (count > q.available) marketFail("market_quota");
+    if (!Number.isSafeInteger(price) || price < 1 || price > marketCeiling(count * unit, policy.maxPerDollar)) marketFail("market_price", 400);
+    if (marketUnits(fresh.balance) < expectedFee) marketFail("market_balance");
+    let activatedSellerNow = false;
+    if (expectedFee > 0 || !(await marketActivationsC.findOne({ _id: `${fresh.id}:seller` }))) {
+      activatedSellerNow = await marketChargeActivation(fresh, "seller", expectedFee, now);
+    }
+    const offer = {
+      _id: "of_" + crypto.randomBytes(9).toString("base64url"),
+      owner: fresh.id, service, count, unit, price, status: "open",
+      day: marketDay(now), createdAt: now, used: 0, buyer: null, soldAt: null, cancelledAt: null, adminCancelled: false
+    };
+    try {
+      await marketOffersC.insertOne(offer);
+    } catch (e) {
+      if (activatedSellerNow) {
+        await marketActivationsC.deleteOne({ _id: `${fresh.id}:seller`, at: now }).catch(() => {});
+        await users.updateOne(
+          { _id: fresh.id },
+          [{
+            $set: {
+              marketActive: false,
+              balance: rnd("$balance", expectedFee / 10000),
+              history: { $filter: { input: { $ifNull: ["$history", []] }, as: "h", cond: { $not: [{ $and: [{ $eq: ["$$h.type", "market_activation"] }, { $eq: ["$$h.at", now] }] }] } } }
+            }
+          }]
+        ).catch(() => {});
+      }
+      throw e;
+    }
+  } else if (["buy", "cancel", "like"].includes(action)) {
+    const id = String(fields.id || "");
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) marketFail("market_invalid", 400);
+    const offer = await marketOffersC.findOne({ _id: id });
+    if (!offer || offer.status !== "open") marketFail("market_closed");
+    if (action === "cancel") {
+      if (offer.owner !== fresh.id) marketFail("market_invalid", 400);
+      const upd = await marketOffersC.updateOne(
+        { _id: id, status: "open", owner: fresh.id },
+        { $set: { status: "cancelled", cancelledAt: now, adminCancelled: false } }
+      );
+      if (!upd.modifiedCount) marketFail("market_closed");
+    } else if (action === "like") {
+      if (!policy.likes || !policy[offer.service]) marketFail("market_paused");
+      if (offer.owner === fresh.id || typeof fields.liked !== "boolean") marketFail("market_invalid", 400);
+      if (fields.liked) {
+        await marketLikesC.updateOne(
+          { _id: `${fresh.id}:${id}` },
+          { $setOnInsert: { _id: `${fresh.id}:${id}`, uid: fresh.id, offerId: id, at: now } },
+          { upsert: true }
+        );
+      } else {
+        await marketLikesC.deleteOne({ _id: `${fresh.id}:${id}` });
+      }
+    } else {
+      // buy
+      if (offer.owner === fresh.id) marketFail("market_self", 400);
+      if (!policy.buying || !policy[offer.service]) marketFail("market_paused");
+      const seller = await getUser(offer.owner);
+      if (!seller || seller.banned) {
+        await marketOffersC.updateOne({ _id: id, status: "open" }, { $set: { status: "expired", expiredAt: now, expireReason: "owner_banned" } });
+        marketFail("market_closed");
+      }
+      const expectedFee = await marketActivationFee(fresh, "buyer", policy);
+      if (fields.price !== offer.price || fields.fee !== expectedFee) marketFail("market_changed");
+      const q = await marketQuota(seller, cfg, policy, offer.service, now);
+      if (!q.enabled) marketFail("market_paused");
+      if (q.freeUsed + q.reservedOpen + q.soldToday > q.dailyLimit || offer.unit !== q.unit || offer.day !== marketDay(now)) marketFail("market_changed");
+      if (marketUnits(fresh.balance) < offer.price + expectedFee) marketFail("market_balance");
+      const claimed = await marketOffersC.findOneAndUpdate(
+        { _id: id, status: "open" },
+        { $set: { status: "sold", buyer: fresh.id, soldAt: now, used: 0 } },
+        { returnDocument: "after" }
+      );
+      if (!claimed) marketFail("market_closed");
+      let insertedBuyerAct = false;
+      try {
+        const needBuyerAct = !(await marketActivationsC.findOne({ _id: `${fresh.id}:buyer` }));
+        if (needBuyerAct) {
+          try {
+            await marketActivationsC.insertOne({ _id: `${fresh.id}:buyer`, uid: fresh.id, role: "buyer", fee: expectedFee, at: now });
+            insertedBuyerAct = true;
+          } catch (e) {
+            if (e.code !== 11000) throw e;
+          }
+        }
+        const feeToCharge = insertedBuyerAct ? expectedFee : 0;
+        const totalUnitsToDeduct = offer.price + feeToCharge;
+        const totalDollarsToDeduct = totalUnitsToDeduct / 10000;
+        const historyEntries = [{ type: "market_purchase", amount: -offer.price / 10000, at: now, ref: "شراء حصة من السوق", offerId: id }];
+        if (insertedBuyerAct) {
+          historyEntries.push({ type: "market_buyer_activation", amount: -feeToCharge / 10000, at: now, ref: "تفعيل الشراء في السوق" });
+        }
+        const buyerSet = {
+          balance: rnd("$balance", -totalDollarsToDeduct),
+          history: { $slice: [{ $concatArrays: [lit(historyEntries), { $ifNull: ["$history", []] }] }, 500] }
+        };
+        if (insertedBuyerAct) buyerSet.buyerActive = lit(true);
+        const paid = await users.findOneAndUpdate(
+          { _id: fresh.id, banned: { $ne: true }, balance: { $gte: totalDollarsToDeduct - 1e-9 } },
+          [{ $set: buyerSet }],
+          { returnDocument: "after" }
+        );
+        if (!paid) marketFail("market_balance");
+      } catch (e) {
+        if (insertedBuyerAct) {
+          await marketActivationsC.deleteOne({ _id: `${fresh.id}:buyer`, at: now }).catch(() => {});
+        }
+        // تراجع عن حجز العرض إن فشل الخصم قبل اكتمال الصفقة.
+        await marketOffersC.updateOne(
+          { _id: id, status: "sold", buyer: fresh.id, soldAt: now },
+          { $set: { status: "open", buyer: null, soldAt: null, used: 0 } }
+        ).catch(() => {});
+        throw e;
+      }
+      const prevLevel = marketLevelOf(seller);
+      const progress = Math.max(0, Math.round(Number(seller.marketProgress) || 0)) + 1;
+      const levelUp = prevLevel < 100 && progress >= policy.salesPerLevel;
+      await mutate(
+        { _id: seller.id },
+        {
+          amount: offer.price / 10000,
+          tx: { type: "market_sale", amount: offer.price / 10000, at: now, ref: "بيع حصة في السوق", offerId: id, eventId: "ms_" + crypto.randomBytes(9).toString("base64url") },
+          set: {
+            marketActive: true,
+            marketSales: Math.max(0, Math.round(Number(seller.marketSales) || 0)) + 1,
+            marketProgress: levelUp ? 0 : progress,
+            marketLevel: levelUp ? prevLevel + 1 : prevLevel
+          }
+        }
+      );
+      _liveRewardsCache = { at: 0, items: [] };
+    }
+  } else {
+    marketFail("market_invalid", 400);
+  }
+  await marketRequestsC.insertOne({
+    _id: `${fresh.id}:${requestId}`, uid: fresh.id, requestId, action, signature, at: now
+  }).catch((e) => { if (e.code !== 11000) throw e; });
+  return marketStateFor(fresh, now);
+}
+async function marketClaimInner(service, u, now = marketNow()) {
+  const cfg = await CFG();
+  const settings = await marketPrepare(cfg, now);
+  const policy = settings.policy;
+  const fresh = await getUser(u.id) || u;
+  if (fresh.banned) fail("banned", 403);
+  const c = cfg[MARKET_CFG_KEY[service]];
+  const disabledCode = service === "special" ? "adsgram_task_disabled" : "adsgram_disabled";
+  const limitCode = service === "special" ? "adsgram_task_limit" : "adsgram_limit";
+  const waitCode = service === "special" ? "adsgram_task_wait" : "adsgram_wait";
+  if (c.enabled === false) fail(disabledCode, 403);
+  const cooldownSec = service === "special" ? Math.max(0, Number(c.cooldownSec) || 0) : Math.max(0, Number(c.cooldown) || 0);
+  const lastAt = Number(fresh[MARKET_LAST_FIELD[service]] || 0);
+  if (lastAt && cooldownSec > 0 && now < lastAt + cooldownSec * 1000) {
+    fail(waitCode, 429, { wait: Math.ceil((lastAt + cooldownSec * 1000 - now) / 1000) });
+  }
+  const q = await marketQuota(fresh, cfg, policy, service, now);
+  if (q.remaining <= 0) fail(limitCode, 409);
+  // إثبات المزوّد: عند تفعيل ADSGRAM_REQUIRE_VERIFIED لا صرف إلا بحدث موثّق
+  // وصل عبر postback بسرّ مشترك، وكل حدث يُستهلك مرة واحدة.
+  let verifiedEvent = null;
+  if (process.env.ADSGRAM_REQUIRE_VERIFIED === "1") {
+    verifiedEvent = await marketVerifiedC.findOneAndUpdate(
+      { uid: fresh.id, service, used: { $ne: true } },
+      { $set: { used: true, usedAt: now } },
+      { sort: { at: 1 }, returnDocument: "after" }
+    );
+    if (!verifiedEvent) marketFail("adsgram_unverified", 409);
+  }
+  const fromPurchase = q.dailyRemaining <= 0;
+  const rewardUnits = q.rewardUnits;
+  const reward = marketDollars(rewardUnits);
+  let batch = null;
+  if (fromPurchase) {
+    batch = await marketOffersC.findOneAndUpdate(
+      { _id: q.firstPurchase._id, buyer: fresh.id, status: "sold", used: { $lt: q.firstPurchase.count } },
+      { $inc: { used: 1 } },
+      { returnDocument: "after" }
+    );
+    if (!batch) {
+      if (verifiedEvent) await marketVerifiedC.updateOne({ _id: verifiedEvent._id }, { $set: { used: false } }).catch(() => {});
+      fail(limitCode, 409);
+    }
+  }
+  const today = marketDay(now);
+  const dayPath = `${MARKET_DAYS_FIELD[service]}.${dayKey(now)}`;
+  const earnedField = MARKET_EARNED_FIELD[service];
+  const updated = await users.findOneAndUpdate(
+    { _id: fresh.id, banned: { $ne: true } },
+    [{
+      $set: {
+        [MARKET_LAST_FIELD[service]]: now,
+        [dayPath]: { $add: [{ $ifNull: [`$${dayPath}`, 0] }, 1] },
+        [`marketQuota.${service}`]: { day: today, freeUsed: fromPurchase ? q.freeUsed : q.freeUsed + 1 },
+        balance: { $round: [{ $add: [{ $ifNull: ["$balance", 0] }, reward] }, 4] },
+        totalEarned: { $round: [{ $add: [{ $ifNull: ["$totalEarned", 0] }, reward] }, 4] },
+        [earnedField]: { $round: [{ $add: [{ $ifNull: [`$${earnedField}`, 0] }, reward] }, 4] },
+        history: {
+          $slice: [{
+            $concatArrays: [[lit({
+              type: "gift", amount: reward, at: now,
+              ref: service === "special" ? "مكافأة إكمال مهمة" : "مكافأة إعلان",
+              network: service === "special" ? "adsgram-task" : "adsgram",
+              source: fromPurchase ? "market" : "daily"
+            })], { $ifNull: ["$history", []] }]
+          }, 500]
+        }
+      }
+    }, ...await receiptStages({ kind: service === "special" ? "adsgram_task" : "ad", amount: reward })],
+    { returnDocument: "after" }
+  );
+  if (!updated) {
+    if (batch) await marketOffersC.updateOne({ _id: batch._id }, { $inc: { used: -1 } }).catch(() => {});
+    if (verifiedEvent) await marketVerifiedC.updateOne({ _id: verifiedEvent._id }, { $set: { used: false } }).catch(() => {});
+    fail(limitCode, 409);
+  }
+  await marketEventsC.insertOne({
+    _id: "ev_" + crypto.randomBytes(12).toString("base64url"),
+    uid: fresh.id, service, day: today, at: now,
+    source: fromPurchase ? "purchase" : "free",
+    offerId: batch ? batch._id : null, unit: rewardUnits,
+    verifiedEventId: verifiedEvent ? verifiedEvent._id : null
+  }).catch(() => {});
+  if (adImps) {
+    await adImps.insertOne({
+      uid: fresh.id, userName: fullName(fresh), username: fresh.username || "",
+      network: service === "special" ? "adsgram-task" : "adsgram",
+      provider: service === "special" ? "adsgram-task" : "adsgram",
+      eventType: "claim", amount: reward, blockId: c.blockId, day: dayKey(now), at: now,
+      source: fromPurchase ? "market" : "daily"
+    }).catch(() => {});
+  }
+  const profile = await profileOf(updated);
+  const out = { profile, reward };
+  if (service === "special") out.adsgramTask = profile.adsgramTask;
+  return out;
+}
+// ===== إدارة السوق =====
+async function marketOverviewInner(now = marketNow()) {
+  const cfg = await CFG();
+  const settings = await marketPrepare(cfg, now);
+  const windowSince = now - 8 * 86400000;
+  const [statusAgg, likes, sellers, buyers, feeAgg, byServiceAgg, recentSold, recentFees] = await Promise.all([
+    marketOffersC.aggregate([{ $group: { _id: "$status", n: { $sum: 1 }, volume: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, "$price", 0] } } } }]).toArray(),
+    marketLikesC.countDocuments({}),
+    marketActivationsC.countDocuments({ role: "seller" }),
+    marketActivationsC.countDocuments({ role: "buyer" }),
+    marketActivationsC.aggregate([{ $group: { _id: "$role", total: { $sum: "$fee" } } }]).toArray(),
+    marketOffersC.aggregate([
+      { $group: {
+        _id: "$service",
+        reserved: { $sum: { $cond: [{ $eq: ["$status", "open"] }, "$count", 0] } },
+        sold: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, "$count", 0] } },
+        used: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, { $ifNull: ["$used", 0] }, 0] } },
+        remaining: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, { $subtract: ["$count", { $ifNull: ["$used", 0] }] }, 0] } },
+        volume: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, "$price", 0] } },
+        paid: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, { $multiply: [{ $ifNull: ["$used", 0] }, "$unit"] }, 0] } },
+        pending: { $sum: { $cond: [{ $eq: ["$status", "sold"] }, { $multiply: [{ $subtract: ["$count", { $ifNull: ["$used", 0] }] }, "$unit"] }, 0] } }
+      } }
+    ]).toArray(),
+    marketOffersC.find({ status: "sold", soldAt: { $gte: windowSince } }, { projection: { soldAt: 1, price: 1 } }).toArray(),
+    marketActivationsC.find({ at: { $gte: windowSince } }, { projection: { at: 1, fee: 1 } }).toArray()
+  ]);
+  const byStatus = Object.fromEntries(statusAgg.map((x) => [x._id, x]));
+  const stats = {
+    open: byStatus.open?.n || 0, sold: byStatus.sold?.n || 0, sellers, buyers,
+    cancelled: byStatus.cancelled?.n || 0, expired: byStatus.expired?.n || 0,
+    volume: byStatus.sold?.volume || 0, likes,
+    sellerFees: feeAgg.find((x) => x._id === "seller")?.total || 0,
+    buyerFees: feeAgg.find((x) => x._id === "buyer")?.total || 0
+  };
+  const byService = Object.fromEntries(MARKET_SERVICES.map((k) => {
+    const r = byServiceAgg.find((x) => x._id === k) || {};
+    return [k, {
+      reserved: r.reserved || 0, sold: r.sold || 0, used: r.used || 0,
+      remaining: r.remaining || 0, volume: r.volume || 0, paid: r.paid || 0, pending: r.pending || 0
+    }];
+  }));
+  const soldByDay = new Map();
+  for (const r of recentSold) {
+    const d = marketDay(r.soldAt);
+    const cur = soldByDay.get(d) || { sold: 0, volume: 0 };
+    cur.sold += 1;
+    cur.volume += r.price || 0;
+    soldByDay.set(d, cur);
+  }
+  const feesByDay = new Map();
+  for (const a of recentFees) {
+    const d = marketDay(a.at);
+    feesByDay.set(d, (feesByDay.get(d) || 0) + (a.fee || 0));
+  }
+  const daily = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(now);
+    d.setDate(d.getDate() - i);
+    const day = marketDay(d.getTime());
+    return { day, sold: soldByDay.get(day)?.sold || 0, volume: soldByDay.get(day)?.volume || 0, fees: feesByDay.get(day) || 0 };
+  });
+  return {
+    stats,
+    settings: { version: settings.version, policy: settings.policy, quotas: marketQuotasOf(cfg) },
+    byService, daily
+  };
+}
+async function marketSaveInner(body, now = marketNow()) {
+  const cfg = await CFG();
+  const settings = await marketPrepare(cfg, now);
+  const input = body?.settings || {};
+  if (input.version !== settings.version) marketFail("market_changed");
+  const p = input.policy || {};
+  const boolKeys = ["selling", "buying", "likes", "special", "adsgram"];
+  const validPolicy = boolKeys.every((k) => typeof p[k] === "boolean")
+    && [p.sellerFee, p.buyerFee, p.maxPerDollar, p.salesPerLevel].every((n) => Number.isSafeInteger(n) && n >= 0)
+    && p.maxPerDollar >= 1 && p.maxPerDollar <= 6000 && p.salesPerLevel >= 1
+    && p.sellerFee <= 100000000 && p.buyerFee <= 100000000;
+  const quotas = input.quotas || {};
+  const validQuotas = MARKET_SERVICES.every((k) =>
+    Number.isSafeInteger(quotas[k]?.dailyLimit) && quotas[k].dailyLimit >= 1 && quotas[k].dailyLimit <= 10000
+    && Number.isSafeInteger(quotas[k]?.unit) && quotas[k].unit >= 2 && quotas[k].unit <= 1000000);
+  if (!validPolicy || !validQuotas) fail("bad_value", 400);
+  const before = { version: settings.version, policy: settings.policy, quotas: marketQuotasOf(cfg) };
+  const policy = {
+    selling: p.selling, buying: p.buying, likes: p.likes, special: p.special, adsgram: p.adsgram,
+    sellerFee: p.sellerFee, buyerFee: p.buyerFee, maxPerDollar: p.maxPerDollar, salesPerLevel: p.salesPerLevel
+  };
+  const changedServices = MARKET_SERVICES.filter((k) =>
+    quotas[k].dailyLimit !== before.quotas[k].dailyLimit || quotas[k].unit !== before.quotas[k].unit);
+  // توحيد الحصص مع إعدادات الخدمة الحالية دون مس blockId أو cooldown أو enabled.
+  const set = {};
+  for (const k of MARKET_SERVICES) {
+    const key = MARKET_CFG_KEY[k];
+    set[key] = { ...cfg[key], dailyLimit: quotas[k].dailyLimit, reward: marketDollars(quotas[k].unit) };
+  }
+  await settingsC.updateOne({ _id: "main" }, { $set: set }, { upsert: true });
+  cfgCache = { at: 0, v: null };
+  for (const k of changedServices) {
+    await marketOffersC.updateMany(
+      { status: "open", service: k },
+      { $set: { status: "expired", expiredAt: now, expireReason: "quota_changed" } }
+    );
+  }
+  const after = { version: settings.version + 1, policy, quotas: Object.fromEntries(MARKET_SERVICES.map((k) => [k, { dailyLimit: quotas[k].dailyLimit, unit: quotas[k].unit }])) };
+  const upd = await marketSettingsC.updateOne(
+    { _id: "main", version: settings.version },
+    { $set: { version: after.version, policy, quotaSnapshot: after.quotas, updatedAt: now } }
+  );
+  if (!upd.modifiedCount) marketFail("market_changed");
+  await marketLogC.insertOne({
+    _id: `log_${crypto.randomBytes(9).toString("hex")}`,
+    action: "settings", at: now, version: after.version, before, after, admin: "admin-token"
+  }).catch(() => {});
+  return marketOverviewInner(now);
+}
+async function marketAdminCancelInner(body, now = marketNow()) {
+  const cfg = await CFG();
+  await marketPrepare(cfg, now);
+  const id = String(body?.id || "");
+  const upd = await marketOffersC.updateOne(
+    { _id: id, status: "open" },
+    { $set: { status: "cancelled", cancelledAt: now, adminCancelled: true } }
+  );
+  if (!upd.modifiedCount) marketFail("market_closed");
+  await marketLogC.insertOne({
+    _id: `log_${crypto.randomBytes(9).toString("hex")}`,
+    action: "cancel", at: now, id, admin: "admin-token"
+  }).catch(() => {});
+  return { ok: true };
+}
+async function marketRecordsInner(body, now = marketNow()) {
+  const cfg = await CFG();
+  const settings = await marketPrepare(cfg, now);
+  const kind = String(body?.kind || "");
+  const query = String(body?.query || "").trim().slice(0, 80);
+  const page = Math.max(1, Math.round(Number(body?.page) || 1));
+  const skip = (page - 1) * 20;
+  const nameOf = (u) => u ? [u.first_name, u.last_name].filter(Boolean).join(" ") || "حساب" : "حساب محذوف";
+  const userIdsByQuery = async () => {
+    if (!query) return null;
+    const rx = new RegExp(escRe(query), "i");
+    const or = [{ first_name: rx }, { last_name: rx }, { username: rx }];
+    if (/^\d+$/.test(query)) or.push({ _id: Number(query) });
+    const rows = await users.find({ $or: or }, { projection: { _id: 1 } }).limit(500).toArray();
+    return rows.map((x) => x._id);
+  };
+  if (kind === "offers") {
+    const status = String(body?.status || "");
+    const service = String(body?.service || "");
+    if (status && !["open", "sold", "expired", "cancelled"].includes(status)) fail("bad_value", 400);
+    if (service && !MARKET_SERVICES.includes(service)) fail("bad_value", 400);
+    const match = {};
+    if (status) match.status = status;
+    if (service) match.service = service;
+    if (query) {
+      const ids = await userIdsByQuery();
+      match.$or = [{ _id: new RegExp(escRe(query), "i") }, { owner: { $in: ids } }, { buyer: { $in: ids } }];
+    }
+    const [total, rows] = await Promise.all([
+      marketOffersC.countDocuments(match),
+      marketOffersC.find(match).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(20).toArray()
+    ]);
+    const ids = [...new Set(rows.flatMap((r) => [r.owner, r.buyer]).filter(Boolean))];
+    const [people, likeAgg] = await Promise.all([
+      ids.length ? users.find({ _id: { $in: ids } }, { projection: { first_name: 1, last_name: 1 } }).toArray() : [],
+      rows.length ? marketLikesC.aggregate([{ $match: { offerId: { $in: rows.map((r) => r._id) } } }, { $group: { _id: "$offerId", n: { $sum: 1 } } }]).toArray() : []
+    ]);
+    const byId = new Map(people.map((x) => [x._id, x]));
+    const likes = new Map(likeAgg.map((x) => [x._id, x.n]));
+    return {
+      total,
+      rows: rows.map((r) => ({
+        id: r._id, service: r.service, status: r.status, count: r.count, unit: r.unit, price: r.price,
+        used: r.used || 0, likes: likes.get(r._id) || 0, at: r.createdAt,
+        soldAt: r.soldAt || null, cancelledAt: r.cancelledAt || null, adminCancelled: !!r.adminCancelled,
+        owner: r.owner, name: nameOf(byId.get(r.owner)), buyer: r.buyer || null,
+        buyerName: r.buyer ? nameOf(byId.get(r.buyer)) : ""
+      }))
+    };
+  }
+  if (kind === "accounts") {
+    const ids = await userIdsByQuery();
+    const match = ids ? { _id: { $in: ids } } : {};
+    const [total, rows] = await Promise.all([
+      users.countDocuments(match),
+      users.find(match).sort({ joinedAt: -1, _id: -1 }).skip(skip).limit(20).toArray()
+    ]);
+    const out = [];
+    for (const u of rows) {
+      const stock = {};
+      for (const k of MARKET_SERVICES) {
+        const q = await marketQuota(u, cfg, settings.policy, k, now);
+        stock[k] = { daily: q.dailyRemaining, purchased: q.marketRemaining, available: q.available };
+      }
+      out.push({
+        account: u.id, name: nameOf(u), active: !!u.marketActive, buyerActive: !!u.buyerActive,
+        level: marketLevelOf(u), sales: Math.max(0, Math.round(Number(u.marketSales) || 0)),
+        purchases: await marketOffersC.countDocuments({ buyer: u.id, status: "sold" }),
+        at: u.joinedAt || 0, stock
+      });
+    }
+    return { total, rows: out };
+  }
+  if (kind === "fees") {
+    const ids = await userIdsByQuery();
+    const match = ids ? { uid: { $in: ids } } : {};
+    const [total, rows] = await Promise.all([
+      marketActivationsC.countDocuments(match),
+      marketActivationsC.find(match).sort({ at: -1, _id: -1 }).skip(skip).limit(20).toArray()
+    ]);
+    const people = rows.length
+      ? await users.find({ _id: { $in: [...new Set(rows.map((r) => r.uid))] } }, { projection: { first_name: 1, last_name: 1 } }).toArray()
+      : [];
+    const byId = new Map(people.map((x) => [x._id, x]));
+    return {
+      total,
+      rows: rows.map((r) => ({ account: r.uid, name: nameOf(byId.get(r.uid)), role: r.role, at: r.at, fee: r.fee }))
+    };
+  }
+  if (kind === "log") {
+    const match = query ? { $or: [{ action: new RegExp(escRe(query), "i") }, { id: new RegExp(escRe(query), "i") }] } : {};
+    const [total, rows] = await Promise.all([
+      marketLogC.countDocuments(match),
+      marketLogC.find(match).sort({ at: -1, _id: -1 }).skip(skip).limit(20).toArray()
+    ]);
+    return {
+      total,
+      rows: rows.map((r) => r.action === "settings"
+        ? { action: "settings", at: r.at, version: r.version, before: r.before, after: r.after }
+        : { action: r.action, at: r.at, id: r.id })
+    };
+  }
+  fail("bad_value", 400);
+}
+
+// صورة البائع عبر تذكرة قصيرة الصلاحية فقط، دون مصادقة ودون رابط خارجي أو هوية.
+function stripJpegMetadata(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return buf;
+  const out = [Buffer.from([0xff, 0xd8])];
+  let i = 2;
+  while (i + 1 < buf.length) {
+    if (buf[i] !== 0xff) { out.push(buf.subarray(i)); break; }
+    while (i < buf.length && buf[i] === 0xff) i++;
+    if (i >= buf.length) break;
+    const marker = buf[i++];
+    if (marker === 0xd9) { out.push(Buffer.from([0xff, 0xd9])); break; }
+    if (marker === 0xda) { out.push(Buffer.from([0xff, 0xda]), buf.subarray(i)); break; }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { out.push(Buffer.from([0xff, marker])); continue; }
+    if (i + 1 >= buf.length) break;
+    const len = buf.readUInt16BE(i);
+    if (len < 2 || i + len > buf.length) break;
+    const drop = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
+    if (!drop) out.push(Buffer.from([0xff, marker]), buf.subarray(i, i + len));
+    i += len;
+  }
+  return Buffer.concat(out);
+}
+function detectImageMime(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  return null;
+}
+app.get("/api/market/avatar/:ticket", limiter("marketavatar", 240, 6e4), wrap(async (req, res) => {
+  const ticket = String(req.params.ticket || "");
+  if (!/^[A-Za-z0-9_-]{20,96}$/.test(ticket)) return res.sendStatus(404);
+  const doc = await marketAvatarsC.findOne({ _id: ticket, expiresAt: { $gt: marketNow() } });
+  if (!doc) return res.sendStatus(404);
+  const owner = await getUser(doc.uid);
+  if (!owner || owner.banned) return res.sendStatus(404);
+  let bytes = null;
+  if (BOT_TOKEN) {
+    const photos = await tgCall("getUserProfilePhotos", { user_id: doc.uid, limit: 1 }).catch(() => null);
+    const thumb = photos?.result?.photos?.[0]?.find((x) => x.width <= 360 && x.height <= 360 && !(x.file_size > 512e3))
+      || photos?.result?.photos?.[0]?.[0];
+    if (thumb?.file_id) {
+      const encoded = await downloadTelegramFileBase64(thumb.file_id, 512e3).catch(() => null);
+      if (encoded) bytes = Buffer.from(encoded, "base64");
+    }
+  }
+  if (!bytes && /^https?:\/\//i.test(owner.photo_url || "")) {
+    const allowHttp = process.env.NODE_ENV === "test";
+    if (/^https:\/\//i.test(owner.photo_url) || allowHttp) {
+      const r = await fetch(owner.photo_url, { redirect: "error", signal: AbortSignal.timeout(8e3) }).catch(() => null);
+      if (r && r.ok && /^image\//i.test(r.headers.get("content-type") || "")) {
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length <= 512e3) bytes = buf;
+      }
+    }
+  }
+  if (!bytes) return res.sendStatus(404);
+  let mime = detectImageMime(bytes);
+  // إعادة ترميز مصغّرة دون بيانات وصفية عبر @napi-rs/canvas، أو إزالة مقاطع EXIF/APPn/COM من JPEG.
+  let reencoded = false;
+  try {
+    const { createCanvas, loadImage } = require("@napi-rs/canvas");
+    const img = await loadImage(bytes);
+    const side = 160;
+    const canvas = createCanvas(side, side);
+    const ctx = canvas.getContext("2d");
+    const scale = Math.max(side / img.width, side / img.height);
+    const w = img.width * scale, h = img.height * scale;
+    ctx.drawImage(img, (side - w) / 2, (side - h) / 2, w, h);
+    bytes = await canvas.encode("jpeg", 82);
+    mime = "image/jpeg";
+    reencoded = true;
+  } catch {}
+  if (!reencoded) {
+    if (mime === "image/jpeg") bytes = stripJpegMetadata(bytes);
+    else if (!mime) return res.sendStatus(404);
+  }
+  res.setHeader("Content-Type", mime || "image/jpeg");
+  res.setHeader("Cache-Control", "private, max-age=240");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  return res.send(bytes);
+}));
+// إثبات تنفيذ AdsGram الخادمي (Reward URL): لا يعمل إلا بسرّ مشترك في البيئة.
+// عند ضبط ADSGRAM_REQUIRE_VERIFIED=1 لا تُصرف مطالبة إلا بحدث موثّق لم يُستهلك.
+async function adsgramPostback(req, res) {
+  try {
+    await dbReady();
+    const secret = (process.env.ADSGRAM_POSTBACK_SECRET || "").trim();
+    if (!secret) return res.status(503).send("not_configured");
+    const given = String(req.headers["x-adsgram-secret"] || req.query.secret || req.body?.secret || "");
+    if (!safeEq(given, secret)) return res.sendStatus(403);
+    const q = { ...req.query, ...(req.body || {}) };
+    const uid = Number(q.uid || q.userId || q.user_id || 0);
+    const eventId = String(q.eventId || q.event_id || q.txId || q.id || "").slice(0, 128);
+    const blockId = String(q.blockId || q.block_id || "");
+    const service = q.service === "special" || /^task-/.test(blockId) ? "special" : "adsgram";
+    if (!Number.isSafeInteger(uid) || uid <= 0 || !eventId) return res.status(400).send("missing_params");
+    try {
+      await marketVerifiedC.insertOne({ _id: `${service}:${eventId}`, uid, service, blockId, used: false, at: marketNow() });
+    } catch (e) {
+      if (e.code !== 11000) throw e;
+      return res.status(200).send("duplicate");
+    }
+    return res.status(200).send("ok");
+  } catch (e) {
+    console.error("[adsgram postback]", e.message);
+    return res.status(500).send("error");
+  }
+}
+app.get("/api/adsgram/postback", adsgramPostback);
+app.post("/api/adsgram/postback", adsgramPostback);
+
 app.use("/api", U);
-var MSG = { not_joined: "لم يتم التحقق من تنفيذ المهمة", ads_pending: "لم تكتمل مدة الإعلان بعد", ads_wait: "انتظر قبل الإعلان التالي", adsgram_disabled: "إعلانات AdsGram متوقفة مؤقتًا حاليًا", adsgram_limit: "بلغت الحد اليومي لمشاهدة إعلانات AdsGram", adsgram_wait: "انتظر انتهاء المدة الفاصلة قبل الإعلان التالي", adsgram_task_disabled: "المهمات الخاصة متوقفة مؤقتًا حاليًا", adsgram_task_limit: "بلغت الحد اليومي للمهمات الخاصة", adsgram_task_wait: "انتظر انتهاء المدة الفاصلة قبل المهمة التالية", not_telegram: "افتح التطبيق من داخل تيليجرام", bad_session: "جلسة غير صالحة", expired: "انتهت الجلسة", banned: "الحساب محظور", not_found: "غير موجود", contest_not_met: "لم تكتمل شروط المسابقة بعد", rate_limited: "طلبات كثيرة، حاول لاحقًا" };
+var MSG = { not_joined: "لم يتم التحقق من تنفيذ المهمة", ads_pending: "لم تكتمل مدة الإعلان بعد", ads_wait: "انتظر قبل الإعلان التالي", adsgram_disabled: "إعلانات AdsGram متوقفة مؤقتًا حاليًا", adsgram_limit: "بلغت الحد اليومي لمشاهدة إعلانات AdsGram", adsgram_wait: "انتظر انتهاء المدة الفاصلة قبل الإعلان التالي", adsgram_task_disabled: "المهمات الخاصة متوقفة مؤقتًا حاليًا", adsgram_task_limit: "بلغت الحد اليومي للمهمات الخاصة", adsgram_task_wait: "انتظر انتهاء المدة الفاصلة قبل المهمة التالية", not_telegram: "افتح التطبيق من داخل تيليجرام", bad_session: "جلسة غير صالحة", expired: "انتهت الجلسة", banned: "الحساب محظور", not_found: "غير موجود", contest_not_met: "لم تكتمل شروط المسابقة بعد", rate_limited: "طلبات كثيرة، حاول لاحقًا", ...MARKET_MSG, bad_value: "قيمة غير صالحة", unauthorized: "غير مصرّح" };
 app.use((req, res) => res.status(404).json({ success: false, code: "not_found", message: "المسار غير موجود" }));
 app.use((err, req, res, next) => {
   if (err instanceof AppError) return res.status(err.status).json({ success: false, code: err.code, message: MSG[err.code] || err.code, ...err.extra });
